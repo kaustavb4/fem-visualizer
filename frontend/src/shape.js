@@ -125,3 +125,26 @@ export function toSolverConditions(conditions, newtons, direction) {
         ? { kind, index, push: newtons } : { kind, index, fx: dx * newtons, fy: dy * newtons })),
   }
 }
+
+export function shapeBounds(points) {
+  const xs = points.map((p) => p[0]), ys = points.map((p) => p[1])
+  const [x, y] = [Math.min(...xs), Math.min(...ys)]
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }
+}
+
+// Area in drawing units, with the holes taken out
+export const shapeArea = (points, holes) => Math.abs(points.reduce((s, [x, y], i) => {
+  const [x2, y2] = points[(i + 1) % points.length]
+  return s + (x * y2 - x2 * y) / 2
+}, 0)) - holes.reduce((s, h) => s + Math.PI * h.r ** 2, 0)
+
+// Stretches the outline to a new width and height, keeping its lower left
+// corner. Holes stay round and only shrink where they would no longer fit.
+export function resizeShape(points, holes, w, h) {
+  const b = shapeBounds(points)
+  const move = ([x, y]) => [b.x + ((x - b.x) * w) / b.w, b.y + b.h - ((b.y + b.h - y) * h) / b.h]
+  const next = points.map(move)
+  const moved = holes.map((hole) => { const [x, y] = move([hole.x, hole.y]); return { ...hole, x, y } })
+  moved.forEach((hole, i) => { hole.r = Math.min(hole.r, 0.9 * clearance(next, moved, hole.x, hole.y, i)) })
+  return { points: next, holes: moved }
+}

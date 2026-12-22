@@ -1,16 +1,36 @@
 import * as d3 from 'd3'
-import { fmtDisp, fmtStress } from './problems'
+import { fmtDisp, fmtFactor, fmtStress, minus } from './units'
 
 // What the colors can show. `peak` names the callout for the largest value.
 export const RESULT_TYPES = [
-  { id: 'vm',    label: 'Overall stress',      peak: 'Peak stress',      title: 'von Mises stress: compare it with the yield strength' },
-  { id: 'disp',  label: 'Movement',            title: 'How far each point moves' },
-  { id: 'p1',    label: 'Tension',             peak: 'Peak tension',     title: 'Largest principal stress: positive where the material is pulled apart' },
-  { id: 'p2',    label: 'Compression',         peak: 'Peak compression', title: 'Smallest principal stress: negative where the material is squeezed' },
-  { id: 'sx',    label: 'Horizontal stress',   peak: 'Peak horizontal',  title: 'Stress along X. Positive is tension' },
-  { id: 'sy',    label: 'Vertical stress',     peak: 'Peak vertical',    title: 'Stress along Y. Positive is tension' },
-  { id: 'txy',   label: 'Shear stress',        peak: 'Peak shear',       title: 'Sideways sliding stress' },
+  { id: 'vm',    label: 'Overall stress (von Mises)', peak: 'Peak stress (von Mises)', title: 'All stress combined into one number to compare with the yield strength' },
+  { id: 'disp',  label: 'Displacement (movement)', title: 'How far each point moves' },
+  { id: 'p1',    label: 'Tension (principal)',     peak: 'Peak tension',     title: 'Largest principal stress: positive where the material is pulled apart' },
+  { id: 'p2',    label: 'Compression (principal)', peak: 'Peak compression', title: 'Smallest principal stress: negative where the material is squeezed' },
+  { id: 'sx',    label: 'Horizontal stress (σx)',  peak: 'Peak horizontal stress', title: 'Stress along X. Positive is tension' },
+  { id: 'sy',    label: 'Vertical stress (σy)',    peak: 'Peak vertical stress',   title: 'Stress along Y. Positive is tension' },
+  { id: 'txy',   label: 'Shear stress (τxy)',      peak: 'Peak shear stress',      title: 'Sideways sliding stress' },
 ]
+
+// Why the reported peak may not be exact, or null if it can be trusted
+export function peakWarning(mesh) {
+  if (mesh.sharp?.includes(mesh.max_vm_node_idx)) {
+    return 'Peak is at a sharp corner and grows with mesh refinement. Treat as approximate.'
+  }
+  if (mesh.peak_beside_point) {
+    return 'Peak is at a load or support point and grows with mesh refinement. Treat as approximate.'
+  }
+  if (mesh.near_point_vm > mesh.max_von_mises) {
+    return `Stress right at a load or support point (${fmtStress(mesh.near_point_vm)} here) grows with mesh refinement, so it is left out of the peak.`
+  }
+  return null
+}
+
+// Elements with any corner above a stress, using the same node values as every view
+export const elementsOver = (mesh, limit) => {
+  const skip = new Set(mesh.near_point)
+  return mesh.elements.filter((e) => e.some((n) => mesh.node_vm[n] > limit && !skip.has(n)))
+}
 
 const STRESS = d3.interpolateRgbBasis([
   '#1a237e', '#1565c0', '#0288d1', '#00bcd4', '#26a69a', '#66bb6a', '#d4e157', '#ffca28', '#ffa726', '#ef5350', '#b71c1c',
@@ -18,29 +38,49 @@ const STRESS = d3.interpolateRgbBasis([
 // Signed results: blue is squeezed, red is pulled
 const SIGNED = d3.piecewise(d3.interpolateRgb, ['#1e3a9e', '#4f83e0', '#b8cdf3', '#f3f3f5', '#f5b8a8', '#e0573f', '#9c1410'])
 
-const signedStress = (v) => (v < 0 ? `−${fmtStress(-v)}` : fmtStress(v))
+const signedStress = (v) => minus(fmtStress(Math.abs(v)), v)
 
-// One value per node, its color range, and how to print it
-export function resultField(mesh, typeId, vmMax) {
+const STRESS_PARTS = {
+  sx: ([x]) => x,
+  sy: ([, y]) => y,
+  txy: ([, , t]) => t,
+  p1: ([x, y, t]) => (x + y) / 2 + Math.hypot((x - y) / 2, t),
+  p2: ([x, y, t]) => (x + y) / 2 - Math.hypot((x - y) / 2, t),
+}
+
+// One value per node, its color range, and how to print it. Everything on
+// screen reads from these node values, so all views agree. `top` fixes the end
+// of the color scale; without it, the colors stretch to the largest value.
+export function resultField(mesh, typeId, top) {
   const type = RESULT_TYPES.find((t) => t.id === typeId)
   if (typeId === 'vm') {
-    return { ...type, values: mesh.node_vm, lo: 0, hi: vmMax, color: STRESS, format: fmtStress, peakNode: mesh.max_vm_node_idx, peakValue: mesh.max_von_mises }
+    return { ...type, values: mesh.node_vm, lo: 0, hi: top || mesh.max_von_mises || 1, color: STRESS, format: fmtStress, peakNode: mesh.max_vm_node_idx, peakValue: mesh.max_von_mises }
   }
   if (typeId === 'disp') {
-    return { ...type, values: mesh.displacements.map(([x, y]) => Math.hypot(x, y)), lo: 0, hi: mesh.max_displacement || 1, color: STRESS, format: fmtDisp, peakNode: -1 }
+    return { ...type, values: mesh.displacements.map(([x, y]) => Math.hypot(x, y)), lo: 0, hi: top || mesh.max_displacement || 1, color: STRESS, format: fmtDisp, peakNode: -1, peakValue: mesh.max_displacement }
   }
-  const pick = {
-    sx: ([x]) => x,
-    sy: ([, y]) => y,
-    txy: ([, , t]) => t,
-    p1: ([x, y, t]) => (x + y) / 2 + Math.hypot((x - y) / 2, t),
-    p2: ([x, y, t]) => (x + y) / 2 - Math.hypot((x - y) / 2, t),
-  }[typeId]
-  const values = mesh.node_stress.map(pick)
-  const rank = typeId === 'p1' ? (v) => v : typeId === 'p2' ? (v) => -v : Math.abs
-  const peakNode = d3.maxIndex(values, rank)
-  const m = d3.max(values, Math.abs) || 1
+  const values = mesh.node_stress.map(STRESS_PARTS[typeId])
+  const skip = new Set(mesh.near_point)
+  const size = typeId === 'p1' ? (v) => v : typeId === 'p2' ? (v) => -v : Math.abs
+  const peakNode = d3.maxIndex(values, (v, i) => (skip.has(i) ? -Infinity : size(v)))
+  const m = top || d3.max(values, (v, i) => (skip.has(i) ? 0 : Math.abs(v))) || 1
   return { ...type, values, lo: -m, hi: m, color: SIGNED, format: signedStress, peakNode, peakValue: values[peakNode] }
+}
+
+// Safety factor on a log scale from 0.5 to 1,000, so strong parts still show detail
+export const SAFETY_TICKS = [0.5, 1, 2, 5, 20, 100, 1000]
+const SAFETY_RANGE = [Math.log(0.5), Math.log(1000)]
+const SAFETY = d3.scaleLinear()
+  .domain([0.5, 1, 1.5, 2.5, 5, 20, 100, 1000].map((f) => (Math.log(f) - SAFETY_RANGE[0]) / (SAFETY_RANGE[1] - SAFETY_RANGE[0])))
+  .range(['#8f1010', '#ef4444', '#f97316', '#fbbf24', '#a3d635', '#22a55e', '#1496a8', '#2b4fa8']).clamp(true)
+
+export function safetyField(mesh, yieldPa) {
+  const [lo, hi] = SAFETY_RANGE
+  return {
+    id: 'safety', label: 'Safety factor', lo, hi, color: SAFETY,
+    values: mesh.node_vm.map((v) => Math.max(lo, Math.min(hi, Math.log(yieldPa / Math.max(v, 1e-9))))),
+    format: (v) => (v >= hi - 1e-9 ? '1,000+' : fmtFactor(Math.exp(v))), peakNode: -1,
+  }
 }
 
 // Smooth filled contours: one band per color level, each covering everything at

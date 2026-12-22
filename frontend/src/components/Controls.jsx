@@ -1,9 +1,8 @@
 import { useState } from 'react'
-import { PROBLEMS, MATERIALS, RECT_BEAMS, matchMaterial, yieldPascals, fmtFactor, fmtForce, fmtMass, reactionName } from '../problems'
+import { PROBLEMS, MATERIALS, GRID_MODELS, holeStresses, matchMaterial, materialCaveat, pointsUp, yieldPascals, reactionName } from '../problems'
+import { UNIT_SYSTEMS, fmtFactor, fmtForce, fmtMass, fmtMoment, fmtStress, inputUnit } from '../units'
 import { clearance, countConditions } from '../shape'
-import { Group, Icon, NumberRow, Row, Segmented, SliderRow, ToggleRow } from './ui'
-
-const LAST_STEP = 20
+import { Group, Icon, NumberRow, QuantityRow, Row, Segmented, SliderRow, ToggleRow } from './ui'
 
 // Small schematic of each model: gray = support, blue = load.
 const THUMBS = {
@@ -28,9 +27,8 @@ function ModelThumb({ id }) {
 }
 
 export default function Controls(props) {
-  const { mode, problemType, onSelectProblem, onDraw, params, setParams } = props
+  const { mode, problemType, onSelectProblem, onDraw } = props
   const isDraw = mode === 'draw'
-  const set = (key) => (v) => setParams((p) => ({ ...p, [key]: v }))
 
   return (
     <aside className="sidebar" aria-label="Setup">
@@ -60,54 +58,109 @@ export default function Controls(props) {
       <LoadGroup {...props} />
       <MaterialGroup {...props} />
 
-      <Group title="Size">
-        {!isDraw && (
-          <>
-            <NumberRow label="Width" unit="m" value={params.width} min={0.05} max={100} step={0.1} onChange={set('width')} />
-            <NumberRow label="Height" unit="m" value={params.height} min={0.05} max={100} step={0.05} onChange={set('height')} />
-          </>
-        )}
-        <NumberRow label="Thickness" unit="mm" value={+(params.thickness * 1000).toPrecision(6)} min={0.1} max={10000} step={5}
-          onChange={(v) => set('thickness')(v / 1000)} />
-        {props.meshData?.area > 0 && (
-          <Row label="Weight"><span className="row-value">{fmtMass(props.meshData.area * params.thickness * params.density)}</span></Row>
-        )}
-      </Group>
-
+      <SizeGroup {...props} />
+      <HoleStressGroup {...props} />
       <MeshGroup {...props} />
       {mode !== 'crack' && props.meshData?.reactions?.length > 0 && <ReactionsGroup {...props} />}
     </aside>
   )
 }
 
+function SizeGroup({ mode, problemType, params, setParams, units, setUnits, outline, onResizeOutline, meshData, solvedParams, outdated }) {
+  const isDraw = mode === 'draw'
+  const set = (key) => (v) => setParams((p) => ({ ...p, [key]: v }))
+  const { width: w, height: h } = params
+  // A drawing's area is known before it is solved
+  const area = isDraw ? outline?.area : meshData?.area
+  const mass = area > 0 && area * (isDraw ? params : solvedParams).thickness * (isDraw ? params : solvedParams).density
+  const inner = problemType === 'l_bracket' ? 0.8 * 0.65 * Math.min(w, h) : 0.8 * Math.min(0.375 * w, 0.7 * h)
+  return (
+    <Group title="Size" footer={isDraw && outline ? 'Changing the width or height stretches the outline. Holes stay round.' : undefined}>
+      <label className="row">
+        <span className="row-label">Units</span>
+        <select value={units} onChange={(e) => setUnits(e.target.value)}>
+          {UNIT_SYSTEMS.map((u) => <option key={u.id} value={u.id}>{u.label}</option>)}
+        </select>
+      </label>
+      {!isDraw && (
+        <>
+          <QuantityRow kind="length" label="Width" value={w} min={0.01} max={100} step={10} onChange={set('width')} />
+          <QuantityRow kind="length" label="Height" value={h} min={0.01} max={100} step={10} onChange={set('height')} />
+          {params.hole_diameter && (
+            <QuantityRow kind="length" label="Hole diameter" value={params.hole_diameter} min={0.05 * Math.min(w, h)} max={0.9 * Math.min(w, h)}
+              step={10} onChange={set('hole_diameter')} />
+          )}
+          {params.fillet !== undefined && mode !== 'crack' && (
+            <QuantityRow kind="length" label="Inside corner" note="Radius. 0 is sharp" value={params.fillet} min={0} max={inner} step={5}
+              onChange={set('fillet')} />
+          )}
+        </>
+      )}
+      {isDraw && outline && (
+        <>
+          <QuantityRow kind="length" label="Overall width" value={outline.w} min={0.01} max={100} step={10} onChange={(v) => onResizeOutline(v, outline.h)} />
+          <QuantityRow kind="length" label="Overall height" value={outline.h} min={0.01} max={100} step={10} onChange={(v) => onResizeOutline(outline.w, v)} />
+        </>
+      )}
+      <QuantityRow kind="length" label="Thickness" value={params.thickness} min={0.0001} max={10} step={5} onChange={set('thickness')} />
+      {mass > 0 && <Row label="Mass"><span className={`row-value${outdated && !isDraw ? ' is-outdated' : ''}`}>{fmtMass(mass)}</span></Row>}
+    </Group>
+  )
+}
+
+function HoleStressGroup({ mode, problemType, meshData, solvedParams, outdated, loadType }) {
+  const s = mode === 'preset' && meshData?.holes && loadType !== 'custom' && holeStresses(problemType, meshData, solvedParams)
+  if (!s) return null
+  const pulled = problemType === 'plate_hole'
+  const rows = [
+    ['Highest on the hole’s rim', fmtStress(s.peak)],
+    [pulled ? 'Average, full section' : 'Bending, full section', fmtStress(s.gross)],
+    [pulled ? 'Average, beside the hole' : 'Bending, beside the hole', fmtStress(s.net)],
+    ...(pulled ? [['Kt, full section', (s.peak / s.gross).toFixed(2)], ['Kt, beside the hole', (s.peak / s.net).toFixed(2)]] : []),
+  ]
+  return (
+    <Group title="Stress around the hole" footer={pulled
+      ? 'Kt is how many times higher the stress is than the average. A tiny hole in a wide plate gives 3.'
+      : 'Bending values are hand formulas (M·c/I) at the hole, with and without the material it removes.'}>
+      {rows.map(([label, value]) => (
+        <Row key={label} label={label}><span className={`row-value${outdated ? ' is-outdated' : ''}`}>{value}</span></Row>
+      ))}
+    </Group>
+  )
+}
+
 function FractureGroup({
   params, setParams, meshData, yieldStrength, crackElemIdx, onClearCrack,
   propSteps, propStepIdx, propComputing, propPlaying, propOutcome, propSpeed, setPropSpeed,
-  onSeekStep, onRunPropagation, onStopPropagation, onReplayCrack,
+  onSeekStep, onRunPropagation, onStopPropagation, onReplayCrack, hasDrawing, outdated, problemType,
 }) {
   const yPa = yieldPascals(yieldStrength)
   const placed = crackElemIdx !== null
-  const factor = yPa && meshData?.max_von_mises > 0 ? yPa / meshData.max_von_mises : null
-  const tooWeak = placed && propSteps.length === 0 && !propComputing && factor > 1
+  // The test looks at the stress in the middle of each block
+  const factor = yPa && meshData?.max_element_vm > 0 ? yPa / meshData.max_element_vm : null
+  const tooWeak = placed && !outdated && propSteps.length === 0 && !propComputing && factor > 1
+  const firstDamage = params.load * factor
+  const suggested = Math.sign(params.load) * Math.ceil(Math.abs(firstDamage * 1.5) / 1000) * 1000
   const step = propSteps[propStepIdx]
 
   let status = 'Click the part where you want the notch.'
   if (placed && !yPa) status = 'Enter a yield strength under Material to run the test.'
-  else if (propComputing) status = `Calculating step ${propSteps.length + 1} of ${LAST_STEP + 1}…`
+  else if (propComputing) status = 'Calculating…'
   else if (propOutcome) status = propOutcome
-  else if (tooWeak) status = `This load is too small to break the part. It would take about ${fmtFactor(factor)} times more.`
+  else if (tooWeak) status = `${fmtForce(params.load)} is too small to damage the part. Damage would start at about ${fmtForce(firstDamage)}, ${fmtFactor(factor)} times more.`
   else if (placed) status = 'Ready. The load will rise from zero to the full force.'
 
   return (
-    <Group title="Fracture test">
+    <Group title="Fracture test (simplified)" footer={hasDrawing ? 'This test only works on ready-made models. Your drawing is safe in the Draw tab.' : undefined}>
       <div className="fracture">
         <p role="status">{status}</p>
         {tooWeak && (
           <button type="button" className="btn"
-            onClick={() => setParams((p) => ({ ...p, load: Math.round((p.load * factor * 1.5) / 1000) * 1000 }))}>
-            Use a load that breaks it
+            onClick={() => setParams((p) => ({ ...p, load: suggested }))}>
+            Set the force to {fmtForce(suggested)}
           </button>
         )}
+        {tooWeak && <p className="row-note">That is 1.5 times the load where damage starts, so stress will go above the yield strength on purpose. Your model in the Models tab keeps its own force.</p>}
         <div className="button-row">
           <button type="button" className="btn btn-primary" disabled={propComputing || !placed || !yPa}
             onClick={propPlaying ? onStopPropagation : propSteps.length > 0 ? onReplayCrack : onRunPropagation}>
@@ -118,6 +171,12 @@ function FractureGroup({
             <button type="button" className="btn" disabled={propComputing} onClick={onClearCrack}>Remove notch</button>
           )}
         </div>
+        <details className="how">
+          <summary>How this test works</summary>
+          <p>This is a visual model, not a fracture-mechanics calculation. The notch is one missing block of the mesh. The load rises in 20 equal steps. After each step, every block whose middle is above the yield strength is removed for good, and the part is solved again.</p>
+          <p>It does not use stress intensity (K) or fracture toughness, and removed blocks stand in for tearing. Results depend on the mesh, so use it to see where a part would fail first, not to find the real breaking load.</p>
+          {!GRID_MODELS.includes(problemType) && <p>The part is built from square blocks here, so holes have stepped edges and inside corners are sharp.</p>}
+        </details>
       </div>
       {propSteps.length > 1 && !propComputing && (
         <>
@@ -136,7 +195,7 @@ function FractureGroup({
 
 const DRAW_HELP = 'A fixed edge can’t move. A sliding edge can move along itself but not away from the support.'
 
-function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, conditions, shapePoints, onEditShape, onResetShape }) {
+function DrawingGroup({ snapToGrid, setSnapToGrid, solved, conditions, shapePoints, onEditShape, onResetShape }) {
   const counts = [['Fixed', 'fixed'], ['Sliding', 'sliding'], ['Loaded', 'load']]
     .map(([label, type]) => [label, countConditions(conditions, type)]).filter(([, n]) => n > 0)
   return (
@@ -147,7 +206,7 @@ function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, conditions, s
       ))}
       {shapePoints.length > 0 && (
         <div className="row button-row">
-          {customMeshData && <button type="button" className="btn" onClick={onEditShape}>Edit setup</button>}
+          {solved && <button type="button" className="btn" onClick={onEditShape}>Edit setup</button>}
           <button type="button" className="btn btn-destructive" onClick={onResetShape}>Start over</button>
         </div>
       )}
@@ -155,16 +214,16 @@ function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, conditions, s
   )
 }
 
-const PX_TO_MM = 1000 / 120 // the drawing's 120 px per meter
+const PX_PER_M = 120 // scale of the drawing
 
 function HolesGroup({ shapePoints, holes, onResizeHole, onRemoveHole }) {
   return (
     <Group title="Holes" footer="The mesh is finer around holes, where stress builds up.">
       {holes.map((h, i) => (
         <div className="hole-row" key={i}>
-          <NumberRow label={`Hole ${i + 1} diameter`} unit="mm" step={10} min={20}
-            max={Math.max(20, Math.floor(clearance(shapePoints, holes, h.x, h.y, i) * 0.9 * 2 * PX_TO_MM))}
-            value={+(h.r * 2 * PX_TO_MM).toPrecision(4)} onChange={(d) => onResizeHole(i, d / 2 / PX_TO_MM)} />
+          <QuantityRow kind="length" label={`Hole ${i + 1} diameter`} step={10} min={Math.min(0.01, (h.r * 2) / PX_PER_M)}
+            max={(Math.max(h.r, clearance(shapePoints, holes, h.x, h.y, i) * 0.9) * 2) / PX_PER_M}
+            value={(h.r * 2) / PX_PER_M} onChange={(d) => onResizeHole(i, (d / 2) * PX_PER_M)} />
           <button type="button" className="btn btn-icon" aria-label={`Remove hole ${i + 1}`} title="Remove hole" onClick={() => onRemoveHole(i)}>
             <Icon name="trash" size={16} />
           </button>
@@ -176,18 +235,18 @@ function HolesGroup({ shapePoints, holes, onResizeHole, onRemoveHole }) {
 
 const signed = (v, plus, minus) => `${fmtForce(v)} ${v > 0 ? plus : minus}`
 
-function ReactionsGroup({ meshData }) {
+function ReactionsGroup({ meshData, outdated }) {
   const largest = Math.max(...meshData.reactions.map((r) => Math.hypot(r.fx, r.fy)))
   const small = (v) => Math.abs(v) < largest * 1e-3
   return (
     <Group title="Support forces" footer="How hard each support pushes back on the part. Together they balance the load.">
       {meshData.reactions.map((r, i) => (
         <Row key={i} label={reactionName(r)}>
-          <span className="row-value reaction">
+          <span className={`row-value reaction${outdated ? ' is-outdated' : ''}`}>
             {small(r.fx) && small(r.fy) && 'No force'}
             {!small(r.fy) && <span>{signed(r.fy, 'up', 'down')}</span>}
             {!small(r.fx) && <span>{signed(r.fx, 'right', 'left')}</span>}
-            {Math.abs(r.moment) > largest * 1e-3 && <span>{fmtForce(r.moment)}·m turning</span>}
+            {Math.abs(r.moment) > largest * 1e-3 && <span>{fmtMoment(r.moment)} moment</span>}
           </span>
         </Row>
       ))}
@@ -196,22 +255,24 @@ function ReactionsGroup({ meshData }) {
 }
 
 function LoadGroup({
-  mode, problemType, params, setParams, loadType, onLoadType, customLoads, onClearLoads, customMeshData,
+  mode, problemType, params, setParams, loadType, onLoadType, customLoads, onClearLoads, solved, ownsLoad, skippedLoads,
   conditions, loadDirection, setLoadDirection,
 }) {
-  const isRect = mode !== 'draw' && RECT_BEAMS.includes(problemType)
+  const isRect = mode !== 'draw' && GRID_MODELS.includes(problemType)
   const pullOnly = mode !== 'draw' && PROBLEMS[problemType].loadAxis === 'pull'
   const isCustom = loadType === 'custom'
-  const canPlace = mode === 'preset' || (mode === 'draw' && customMeshData)
+  const canPlace = mode === 'preset' || (mode === 'draw' && solved)
   const options = isRect
     ? [{ id: 'point', label: 'One point' }, { id: 'distributed', label: 'Spread' }]
     : [{ id: 'point', label: mode === 'draw' ? 'Chosen places' : 'Standard' }]
   if (canPlace) options.push({ id: 'custom', label: 'Custom' })
 
-  const setMagnitude = (kN) => setParams((p) => ({ ...p, load: (p.load > 0 ? 1 : -1) * kN * 1000 }))
+  const setMagnitude = (n) => setParams((p) => ({ ...p, load: (pointsUp(p.load) ? 1 : -1) * n }))
+  const [forceUnit] = inputUnit('force')
 
   return (
-    <Group title="Load">
+    <Group title="Load" footer={skippedLoads ? 'The loads you placed in Models are kept there. This test uses the force above.'
+      : ownsLoad ? 'This force is only used in the fracture test.' : undefined}>
       {options.length > 1 && (
         <Row>
           <Segmented label="Load type" className="segmented-fill" options={options} value={loadType} onChange={onLoadType} />
@@ -221,16 +282,17 @@ function LoadGroup({
         <div className="row">
           <span className="row-note">
             {customLoads.length === 0
-              ? 'Click any dot on the part to add a load.'
+              ? 'Click the part near a dot to add a load.'
               : `${customLoads.length} load${customLoads.length === 1 ? '' : 's'} placed. Click a dot to edit it.`}
           </span>
           {customLoads.length > 0 && <button type="button" className="btn" onClick={onClearLoads}>Clear</button>}
         </div>
       ) : (
         <>
-          <NumberRow label={loadType === 'distributed' ? 'Total force'
-            : mode === 'draw' && countConditions(conditions, 'load') > 1 ? 'Force on each' : 'Force'} unit="kN" min={0} step={1}
-            value={+(Math.abs(params.load) / 1000).toPrecision(6)} onChange={setMagnitude} />
+          <QuantityRow kind="force" label={loadType === 'distributed' ? 'Total force'
+            : mode === 'draw' && countConditions(conditions, 'load') > 1 ? 'Force on each' : 'Force'} min={0} max={1e10} step={forceUnit === 'kN' ? 1 : 100}
+            rule={pullOnly ? 'Enter 0 or more. This model is always pulled.' : 'Enter 0 or more. Use Direction to turn the force around.'}
+            value={Math.abs(params.load)} onChange={setMagnitude} />
           {mode === 'draw' && (
             <Row label="Direction" stacked>
               <Segmented label="Load direction" className="segmented-fill" value={loadDirection} onChange={setLoadDirection}
@@ -239,7 +301,7 @@ function LoadGroup({
           )}
           {mode !== 'draw' && !pullOnly && (
             <Row label="Direction">
-              <Segmented label="Load direction" value={params.load > 0 ? 'up' : 'down'}
+              <Segmented label="Load direction" value={pointsUp(params.load) ? 'up' : 'down'}
                 options={[{ id: 'down', label: 'Down' }, { id: 'up', label: 'Up' }]}
                 onChange={(d) => setParams((p) => ({ ...p, load: (d === 'up' ? 1 : -1) * Math.abs(p.load) }))} />
             </Row>
@@ -255,9 +317,7 @@ function LoadGroup({
 function MaterialGroup({ params, setParams, yieldStrength, setYieldStrength }) {
   const material = matchMaterial(params)
   return (
-    <Group title="Material" footer={material?.label === 'Concrete'
-      ? 'Concrete cracks instead of yielding, so choose your own stress limit.'
-      : 'Yield strength is the stress at which the material bends for good.'}>
+    <Group title="Material" footer={materialCaveat(params) ?? 'Yield strength is the stress at which the material bends for good.'}>
       <label className="row">
         <span className="row-label">Material</span>
         <select value={material?.label ?? ''}
@@ -270,14 +330,14 @@ function MaterialGroup({ params, setParams, yieldStrength, setYieldStrength }) {
           {MATERIALS.map((m) => <option key={m.label}>{m.label}</option>)}
         </select>
       </label>
-      <NumberRow label="Yield strength" unit="MPa" min={1} step={10} optional placeholder="None"
-        value={yieldStrength} onChange={(v) => setYieldStrength(String(v))} />
-      <NumberRow label="Stiffness" unit="GPa" min={0.001} step={10}
-        value={+(params.E / 1e9).toPrecision(4)} onChange={(v) => setParams((p) => ({ ...p, E: v * 1e9 }))} />
-      <NumberRow label="Poisson’s ratio" min={0.01} max={0.49} step={0.01}
-        value={params.nu} onChange={(v) => setParams((p) => ({ ...p, nu: v }))} />
-      <NumberRow label="Density" unit="kg/m³" min={1} step={50}
-        value={params.density} onChange={(v) => setParams((p) => ({ ...p, density: v }))} />
+      <QuantityRow kind="strength" label="Yield strength" min={1e4} max={1e11} step={10} optional placeholder="None"
+        value={yieldStrength === '' ? '' : yieldStrength * 1e6} onChange={(v) => setYieldStrength(v === '' ? '' : String(+(v / 1e6).toPrecision(8)))} />
+      <QuantityRow kind="modulus" label="Young’s modulus" note="Stiffness" min={1e6} max={1e13} step={10}
+        value={params.E} onChange={(E) => setParams((p) => ({ ...p, E }))} />
+      <NumberRow label="Poisson’s ratio" note="Sideways shrink" min={0.01} max={0.499} step={0.01}
+        rule="Must be above 0 and below 0.5." value={params.nu} onChange={(nu) => setParams((p) => ({ ...p, nu }))} />
+      <QuantityRow kind="density" label="Density" min={1} max={50000} step={inputUnit('density')[1] > 1 ? 0.01 : 50}
+        value={params.density} onChange={(density) => setParams((p) => ({ ...p, density }))} />
     </Group>
   )
 }
@@ -290,15 +350,18 @@ const DETAIL = [
 
 function MeshGroup({
   mode, problemType, params, setParams, meshDensity, setMeshDensity, loadType, meshData,
-  compareMode, toggleCompareMode, compareNx, setCompareNx, compareNy, setCompareNy, onOpenConvergence,
+  compareMode, toggleCompareMode, compareMesh, setCompareMesh, onOpenConvergence,
 }) {
   const [open, setOpen] = useState(false)
   const isCustom = loadType === 'custom'
   const base = PROBLEMS[problemType].defaults
-  const sizeFor = (f) => ({ nx: Math.min(80, Math.round(base.nx * f)), ny: Math.min(40, Math.round(base.ny * f)) })
+  // Models with holes or inside corners are meshed by detail, not columns and rows
+  const outlined = mode === 'preset' && !GRID_MODELS.includes(problemType)
+  const sizeFor = (f) => (outlined ? { mesh_density: Math.round(base.mesh_density * f) }
+    : { nx: Math.min(80, Math.round(base.nx * f)), ny: Math.min(40, Math.round(base.ny * f)) })
   const active = DETAIL.find((d) => {
     const s = sizeFor(d.factor)
-    return s.nx === params.nx && s.ny === params.ny
+    return Object.keys(s).every((k) => s[k] === params[k])
   })?.id
   const nodeNote = isCustom ? 'Not available with custom loads' : undefined
 
@@ -319,20 +382,19 @@ function MeshGroup({
           </button>
           {open && (
             <>
-              <NumberRow label="Columns" integer min={1} max={80} step={1} value={params.nx}
-                onChange={(nx) => setParams((p) => ({ ...p, nx }))} />
-              <NumberRow label="Rows" integer min={1} max={40} step={1} value={params.ny}
-                onChange={(ny) => setParams((p) => ({ ...p, ny }))} />
+              {(outlined ? [['Detail', 'mesh_density', 4, 40]] : [['Columns', 'nx', 1, 80], ['Rows', 'ny', 1, 40]]).map(([label, key, min, max]) => (
+                <NumberRow key={key} label={label} integer min={min} max={max} value={params[key]}
+                  onChange={(v) => setParams((p) => ({ ...p, [key]: v }))} />
+              ))}
               {mode === 'preset' && (
                 <ToggleRow label="Compare two meshes" checked={compareMode} onChange={toggleCompareMode}
                   disabled={isCustom} title={nodeNote} />
               )}
-              {mode === 'preset' && compareMode && (
-                <>
-                  <NumberRow label="Second: columns" integer min={1} max={80} step={1} value={compareNx} onChange={setCompareNx} />
-                  <NumberRow label="Second: rows" integer min={1} max={40} step={1} value={compareNy} onChange={setCompareNy} />
-                </>
-              )}
+              {mode === 'preset' && compareMode
+                && (outlined ? [['Second: detail', 'mesh_density', 4, 40]] : [['Second: columns', 'nx', 1, 80], ['Second: rows', 'ny', 1, 40]]).map(([label, key, min, max]) => (
+                  <NumberRow key={`2${key}`} label={label} integer min={min} max={max} value={compareMesh[key]}
+                    onChange={(v) => setCompareMesh((m) => ({ ...m, [key]: v }))} />
+                ))}
             </>
           )}
         </>

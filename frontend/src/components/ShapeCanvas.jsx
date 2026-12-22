@@ -1,16 +1,17 @@
 import { useState, useRef, useEffect } from 'react'
 import * as d3 from 'd3'
 import { Icon } from './ui'
-import { LOAD_DIRECTIONS, edgeEnds, outwardNormal, parseKey } from '../shape'
+import { LOAD_DIRECTIONS, edgeEnds, outwardNormal, parseKey, shapeBounds } from '../shape'
+import { fmtLength, fmtTick, gridPitch, inputUnit } from '../units'
 
 const SNAP_RADIUS = 14
-const GRID_PX     = 24 // grid pitch at 100% zoom; the background scales with it
 
 export default function ShapeCanvas({
   points, closed, onAddPoint, onClose, containerRef, snapEnabled, pxPerMeter,
   onUndo, onRedo, canUndo, canRedo,
   conditions, tool, loadDirection, onPick, onSplit, holes, onAddHole, onRemoveHole,
 }) {
+  const GRID_PX = gridPitch() * pxPerMeter // at 100% zoom; the background scales with it
   const [cursor, setCursor] = useState(null)
   const [nearFirst, setNearFirst] = useState(false)
   const [transform, setTransform] = useState(d3.zoomIdentity)
@@ -122,6 +123,37 @@ export default function ShapeCanvas({
     if (closed) d3.select(svgElRef.current).call(zoomBehaviorRef.current.transform, fitTransform())
   }, [])
 
+  // Resizing the outline by typing can push it out of view
+  const bounds = points.length > 1 ? shapeBounds(points) : null
+  const sizeKey = closed ? `${bounds.w.toFixed(2)},${bounds.h.toFixed(2)}` : null
+  const sizeRef = useRef(sizeKey)
+  useEffect(() => {
+    if (sizeKey && sizeRef.current && sizeRef.current !== sizeKey) resetView()
+    sizeRef.current = sizeKey
+  }, [sizeKey])
+
+  const [view, setView] = useState({ w: 0, h: 0 })
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setView({ w: entry.contentRect.width, h: entry.contentRect.height }))
+    observer.observe(svgElRef.current)
+    return () => observer.disconnect()
+  }, [])
+
+  // Ruler labels sit on grid lines, far enough apart to read. Zero is where the
+  // first corner was placed, or the top left of the drawing area before that.
+  const [zeroX, zeroY] = points[0] ?? [0, 0]
+  const every = [1, 2, 5, 10, 20, 50].find((n) => n * GRID_PX * transform.k >= 70) ?? 100
+  const ruler = (offset, zero, length) => {
+    const gap = every * GRID_PX
+    const first = Math.ceil(((0 - offset) / transform.k - zero) / gap)
+    const last = Math.floor(((length - offset) / transform.k - zero) / gap)
+    return Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => {
+      const at = (first + i) * gap
+      return { at: (at + zero) * transform.k + offset, value: at / pxPerMeter }
+    })
+  }
+  const [lengthUnit, lengthFactor] = inputUnit('length')
+
   // A keyboard click has no position, so it splits the edge in the middle
   const pickEdge = (e, i) => {
     if (tool === 'hole') return
@@ -184,7 +216,7 @@ export default function ShapeCanvas({
                 return (
                   <circle key={`hole${i}`} cx={h.x} cy={h.y} r={h.r} className={`pick-hole${tool === 'hole' ? ' is-removable' : ''}`}
                     vectorEffect="non-scaling-stroke"
-                    {...pickProps(`Hole ${i + 1}, ${Math.round((h.r * 2000) / pxPerMeter)} mm`, type, () => {
+                    {...pickProps(`Hole ${i + 1}, ${fmtLength((h.r * 2) / pxPerMeter)}`, type, () => {
                       if (tool === 'hole') onRemoveHole(i)
                       else if (tool !== 'split') onPick(`hole:${i}`)
                     })} />
@@ -200,7 +232,7 @@ export default function ShapeCanvas({
                 return (
                   <line key={i} x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]}
                     className={`pick-edge${type ? ` is-${type}` : ''}`} vectorEffect="non-scaling-stroke"
-                    {...pickProps(`Edge ${i + 1}, ${(Math.hypot(b[0] - a[0], b[1] - a[1]) / pxPerMeter).toFixed(2)} m`, type,
+                    {...pickProps(`Edge ${i + 1}, ${fmtLength(Math.hypot(b[0] - a[0], b[1] - a[1]) / pxPerMeter)}`, type,
                       (e) => pickEdge(e, i))} />
                 )
               })}
@@ -240,7 +272,7 @@ export default function ShapeCanvas({
           {length > 0.01 && (
             <text className="shape-length" x={(last[0] + tip[0]) / 2} y={(last[1] + tip[1]) / 2 - 10 / transform.k}
               fontSize={13 / transform.k} strokeWidth={4 / transform.k}>
-              {length.toFixed(2)} m
+              {fmtLength(length)}
             </text>
           )}
 
@@ -251,6 +283,16 @@ export default function ShapeCanvas({
               vectorEffect="non-scaling-stroke"
             />
           )}
+          {bounds && <SizeMarks bounds={bounds} px={1 / transform.k} pxPerMeter={pxPerMeter} />}
+        </g>
+        <g className="ruler" aria-hidden="true">
+          {ruler(transform.x, zeroX, view.w).filter(({ at }) => at > 60 && at < view.w - 130).map(({ at, value }) => (
+            <g key={`x${value}`}><path d={`M${at} 0v6`} /><text x={at} y={18} textAnchor="middle">{fmtTick(value, lengthFactor)}</text></g>
+          ))}
+          {ruler(transform.y, zeroY, view.h).filter(({ at }) => at > 30).map(({ at, value }) => (
+            <g key={`y${value}`}><path d={`M0 ${at}h6`} /><text x={9} y={at + 4}>{fmtTick(value === 0 ? 0 : -value, lengthFactor)}</text></g>
+          ))}
+          <text x={9} y={18}>{lengthUnit}</text>
         </g>
       </svg>
 
@@ -259,7 +301,7 @@ export default function ShapeCanvas({
           <Icon name="pencil" size={34} />
           <h2>Draw your part</h2>
           <p>Click to place each corner. Click the first corner again to close the shape.</p>
-          <p>Each grid square is {GRID_PX / pxPerMeter} m.</p>
+          <p>Each grid square is {fmtLength(gridPitch())}.</p>
         </div>
       )}
 
@@ -275,6 +317,21 @@ export default function ShapeCanvas({
         </button>
       </div>
     </>
+  )
+}
+
+// Overall width and height, drawn like dimension lines below and left of the part
+function SizeMarks({ bounds: { x, y, w, h }, px, pxPerMeter }) {
+  const gap = 44 * px, tick = 5 * px
+  const [by, lx] = [y + h + gap, x - gap]
+  const text = { fontSize: 12 * px, strokeWidth: 4 * px }
+  return (
+    <g className="size-marks">
+      {w > 1 && <path vectorEffect="non-scaling-stroke" d={`M${x} ${by}H${x + w}M${x} ${by - tick}v${2 * tick}M${x + w} ${by - tick}v${2 * tick}`} />}
+      {w > 1 && <text x={x + w / 2} y={by + 16 * px} textAnchor="middle" {...text}>{fmtLength(w / pxPerMeter)}</text>}
+      {h > 1 && <path vectorEffect="non-scaling-stroke" d={`M${lx} ${y}V${y + h}M${lx - tick} ${y}h${2 * tick}M${lx - tick} ${y + h}h${2 * tick}`} />}
+      {h > 1 && <text x={lx - 8 * px} y={y + h / 2 + 4 * px} textAnchor="end" {...text}>{fmtLength(h / pxPerMeter)}</text>}
+    </g>
   )
 }
 

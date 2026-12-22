@@ -1,3 +1,5 @@
+// Beams are solved on a grid of equal rectangles. The other models are meshed
+// from their outline with triangles, so holes and rounded corners are smooth.
 // loadAxis: 'vertical' loads can point down (negative) or up (positive);
 // 'pull' models are always loaded in tension, so only the magnitude matters.
 // Every model starts 100 mm thick, in steel, without its own weight
@@ -8,13 +10,13 @@ export const PROBLEMS = {
     label: 'Cantilever',
     desc: 'Fixed at the left, free at the right',
     loadAxis: 'vertical',
-    defaults: { nx: 16, ny: 8, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
+    defaults: { nx: 24, ny: 10, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
   },
   simply_supported: {
     label: 'Supported',
     desc: 'Resting on a support at each end',
     loadAxis: 'vertical',
-    defaults: { nx: 20, ny: 8, width: 3, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
+    defaults: { nx: 40, ny: 16, width: 3, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
   },
   fixed_fixed: {
     label: 'Fixed ends',
@@ -26,29 +28,29 @@ export const PROBLEMS = {
     label: 'Plate, hole',
     desc: 'Square plate with a round hole, pulled from the right',
     loadAxis: 'pull',
-    defaults: { nx: 30, ny: 30, width: 1, height: 1, E: 200e9, nu: 0.3, load: 100000, ...COMMON },
+    defaults: { nx: 30, ny: 30, mesh_density: 16, hole_diameter: 0.4, width: 1, height: 1, E: 200e9, nu: 0.3, load: 100000, ...COMMON },
   },
   l_bracket: {
     label: 'L-bracket',
     desc: 'Fixed at the top, loaded at the end of the arm',
     loadAxis: 'vertical',
-    defaults: { nx: 24, ny: 24, width: 1, height: 1, E: 200e9, nu: 0.3, load: -8000, ...COMMON },
+    defaults: { nx: 24, ny: 24, mesh_density: 16, fillet: 0.05, width: 1, height: 1, E: 200e9, nu: 0.3, load: -8000, ...COMMON },
   },
   t_beam: {
     label: 'T-beam',
     desc: 'Supported under the web, loaded along the top',
     loadAxis: 'vertical',
-    defaults: { nx: 28, ny: 18, width: 2, height: 1, E: 200e9, nu: 0.3, load: -20000, ...COMMON },
+    defaults: { nx: 28, ny: 18, mesh_density: 16, fillet: 0.05, width: 2, height: 1, E: 200e9, nu: 0.3, load: -20000, ...COMMON },
   },
   beam_hole: {
     label: 'Beam, hole',
     desc: 'Cantilever with a hole through the middle',
     loadAxis: 'vertical',
-    defaults: { nx: 24, ny: 12, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
+    defaults: { nx: 24, ny: 12, mesh_density: 16, hole_diameter: 0.28, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
   },
 }
 
-export const RECT_BEAMS = ['cantilever', 'simply_supported', 'fixed_fixed']
+export const GRID_MODELS = ['cantilever', 'simply_supported', 'fixed_fixed']
 
 // Typical room-temperature values; real grades vary, so users can edit them.
 // Yield is in MPa and density in kg/m³. Concrete is brittle and has no yield
@@ -66,6 +68,51 @@ export const MATERIALS = [
   { label: 'Concrete',        E: 30e9,  nu: 0.20, density: 2400, yieldMPa: '' },
 ]
 
+// Why the safety factor means less for some materials
+const CAVEATS = {
+  'Concrete': 'Concrete is about ten times weaker in tension than in compression and cracks instead of yielding, so one safety factor can’t describe it. Compare “Tension” and “Compression” with separate limits.',
+  'PLA (3D print)': 'Printed PLA is much weaker between layers and softens near 55 °C. Treat the safety factor as a rough guide.',
+  'ABS plastic': 'Plastics weaken with heat and under long-lasting loads. Treat the safety factor as a rough guide.',
+  'Nylon': 'Nylon weakens with moisture, heat and long-lasting loads. Treat the safety factor as a rough guide.',
+}
+export const materialCaveat = (params) => CAVEATS[matchMaterial(params)?.label]
+
+// Nominal stresses from hand formulas, to set beside the computed peak
+export function handCheck(problemType, p, loadType) {
+  const { width: L, height: h, thickness: t } = p
+  const P = p.load, q = p.self_weight ? -p.density * 9.81 * h * t : 0
+  const Z = (t * h ** 2) / 6
+  if (loadType === 'custom') return null
+  const spread = loadType === 'distributed'
+  const moment = {
+    cantilever: P * L * (spread ? 0.5 : 1) + (q * L ** 2) / 2,
+    simply_supported: (P * L) / (spread ? 8 : 4) + (q * L ** 2) / 8,
+    fixed_fixed: (P * L) / (spread ? 12 : 8) + (q * L ** 2) / 12,
+  }[problemType]
+  return moment === undefined ? null : Math.abs(moment) / Z
+}
+
+// Average stress at the hole, before and after taking the hole away, and how
+// many times higher the stress on the rim is (Kt)
+export function holeStresses(problemType, mesh, p) {
+  const hole = mesh.holes?.[0]
+  if (!hole || !['plate_hole', 'beam_hole'].includes(problemType)) return null
+  const { width: w, height: h, thickness: t } = p
+  const d = 2 * hole.r
+  const rim = mesh.node_vm.filter((_, i) => Math.abs(Math.hypot(mesh.nodes[i][0] - hole.cx, mesh.nodes[i][1] - hole.cy) - hole.r) < hole.r * 1e-3)
+  const peak = Math.max(...rim)
+  if (!(peak > 0)) return null
+  if (problemType === 'plate_hole') {
+    const P = Math.abs(p.load)
+    return { peak, gross: P / (h * t), net: P / ((h - d) * t) }
+  }
+  const M = Math.abs(p.load * (w / 2) + (p.self_weight ? (-p.density * 9.81 * h * t * w ** 2) / 8 : 0))
+  return { peak, gross: (6 * M) / (t * h ** 2), net: (6 * M * h) / (t * (h ** 3 - d ** 3)) }
+}
+
+// Zero keeps its direction: +0 is up, -0 is down
+export const pointsUp = (load) => load > 0 || Object.is(load, 0)
+
 export const matchMaterial = (params) => MATERIALS.find(
   (m) => Math.abs(m.E / params.E - 1) < 0.005 && Math.abs(m.nu - params.nu) < 0.002,
 )
@@ -75,38 +122,13 @@ export const yieldPascals = (yieldStrength) => {
   return v > 0 ? v * 1e6 : null
 }
 
-const sig3 = (v) => Number(v.toPrecision(3)).toLocaleString('en-US')
-
-export function fmtDisp(m) {
-  const mm = m * 1000
-  if (mm === 0) return '0 mm'
-  if (mm < 0.1) return `${sig3(m * 1e6)} µm`
-  if (mm < 1000) return `${sig3(mm)} mm`
-  return `${sig3(m)} m`
-}
-
-export function fmtStress(pa) {
-  if (pa === 0) return '0 MPa'
-  if (pa >= 1e9) return `${sig3(pa / 1e9)} GPa`
-  if (pa >= 1e6) return `${sig3(pa / 1e6)} MPa`
-  return `${sig3(pa / 1e3)} kPa`
-}
-
-export const fmtForce = (n) => (Math.abs(n) >= 1e6
-  ? `${sig3(Math.abs(n) / 1e6)} MN`
-  : `${sig3(Math.abs(n) / 1e3)} kN`)
-
-export const fmtMass = (kg) => (kg < 1 ? `${sig3(kg * 1000)} g` : `${sig3(kg)} kg`)
-
-export const fmtFactor = (f) => (f >= 10 ? Math.round(f).toLocaleString('en-US') : f.toFixed(2))
-
 // Hosted, the solver shares the page's address
 export const API = import.meta.env.DEV ? 'http://localhost:8000' : ''
 
 export async function postJson(path, body, signal) {
   let res
   try {
-    res = await fetch(`${API}${path}`, {
+    res = await fetch(`${API}${path}`, body === undefined ? { signal } : {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

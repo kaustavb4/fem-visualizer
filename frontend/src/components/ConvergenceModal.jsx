@@ -1,36 +1,28 @@
 import { useEffect, useState } from 'react'
 import * as d3 from 'd3'
 import { postJson } from '../problems'
+import { peakWarning } from '../results'
+import { fmtStress, stressUnit } from '../units'
 import { Icon, Sheet } from './ui'
 
 // Relative to the currently-solved mesh: ~coarse, medium, fine, very fine.
 const LEVEL_FACTORS = [0.4, 0.7, 1, 1.5]
 const LEVEL_LABELS  = ['Coarse', 'Medium', 'Fine', 'Very fine']
 
-function computeLevels(mode, params, meshDensity) {
+function computeLevels(body, byGrid) {
   const seen = new Set()
-  const levels = []
-  LEVEL_FACTORS.forEach((f, i) => {
-    if (mode === 'draw') {
-      const d = Math.max(4, Math.min(40, Math.round(meshDensity * f)))
-      if (seen.has(d)) return
-      seen.add(d)
-      levels.push({ label: LEVEL_LABELS[i], meshDensity: d })
-    } else {
-      const nx = Math.max(2, Math.min(80, Math.round(params.nx * f)))
-      const ny = Math.max(2, Math.min(40, Math.round(params.ny * f)))
-      const key = `${nx}x${ny}`
-      if (seen.has(key)) return
-      seen.add(key)
-      levels.push({ label: LEVEL_LABELS[i], nx, ny })
-    }
+  return LEVEL_FACTORS.map((f, i) => {
+    const mesh = byGrid
+      ? { nx: Math.max(2, Math.min(80, Math.round(body.nx * f))), ny: Math.max(2, Math.min(40, Math.round(body.ny * f))) }
+      : { mesh_density: Math.max(4, Math.min(40, Math.round(body.mesh_density * f))) }
+    return { label: LEVEL_LABELS[i], mesh }
+  }).filter(({ mesh }) => {
+    const key = JSON.stringify(mesh)
+    return !seen.has(key) && seen.add(key)
   })
-  return levels
 }
 
-export default function ConvergenceModal({
-  mode, problemType, params, loadType, shape, meshDensity, onClose,
-}) {
+export default function ConvergenceModal({ isDraw, request, grid, onClose }) {
   const [status, setStatus]     = useState('loading') // 'loading' | 'done' | 'error'
   const [points, setPoints]     = useState([])
   const [errorMsg, setErrorMsg] = useState(null)
@@ -40,29 +32,16 @@ export default function ConvergenceModal({
   useEffect(() => {
     let cancelled = false
 
-    const fetchOne = async (lvl) => {
-      const isDraw = mode === 'draw'
-      const data = isDraw
-        ? await postJson('/solve_custom', {
-            ...shape, mesh_density: lvl.meshDensity,
-          })
-        : await postJson('/solve', {
-            ...params, nx: lvl.nx, ny: lvl.ny, problem_type: problemType, load_type: loadType,
-          })
-      return { label: lvl.label, elements: data.elements.length, maxVM: data.max_von_mises }
+    const fetchOne = async ({ label, mesh }) => {
+      const data = await postJson(request.path, { ...request.body, ...mesh })
+      return { label, elements: data.elements.length, maxVM: data.max_von_mises, warning: peakWarning(data), sharp: data.sharp.includes(data.max_vm_node_idx) }
     }
 
     const run = async () => {
       setStatus('loading')
       setErrorMsg(null)
 
-      if (mode === 'draw' && !shape) {
-        setStatus('error')
-        setErrorMsg('Analyze your shape first, then check its mesh.')
-        return
-      }
-
-      const levels = computeLevels(mode, params, meshDensity)
+      const levels = computeLevels(request.body, grid && !isDraw)
       const results = await Promise.allSettled(levels.map(fetchOne))
       if (cancelled) return
 
@@ -101,9 +80,9 @@ export default function ConvergenceModal({
       {status === 'done' && points.length >= 2 && (
         <>
           <p className="convergence-summary">
-            <strong>{change < 5 ? 'The result has settled.' : 'The result is still changing.'}</strong>{' '}
+            <strong>{last.sharp ? 'The peak is at a sharp corner, so it won’t settle.' : change < 5 ? 'The result has settled.' : 'The result is still changing.'}</strong>{' '}
             Peak stress differs by {change.toFixed(1)}% between the two finest meshes.
-            {change >= 5 && ' Try a finer mesh. At sharp corners and supports, stress can keep rising however fine it gets.'}
+            {change >= 5 && !last.warning && ' Try a finer mesh.'}{last.sharp ? ' Stress there keeps rising as the mesh gets finer. Treat it as approximate, or round the corner.' : last.warning && ` ${last.warning}`}
           </p>
           <ConvergenceChart points={points} />
         </>
@@ -122,14 +101,15 @@ function ConvergenceChart({ points }) {
   const innerH = H - M.top - M.bottom
 
   const xs = points.map((p) => p.elements)
-  const ysMPa = points.map((p) => p.maxVM / 1e6)
+  const [unit, f] = stressUnit(Math.max(...points.map((p) => p.maxVM)))
+  const ysMPa = points.map((p) => p.maxVM / f)
   const xScale = d3.scaleLinear().domain([Math.min(...xs), Math.max(...xs)]).nice()
     .range([M.left, M.left + innerW])
   const yMax = Math.max(...ysMPa)
   const yScale = d3.scaleLinear().domain([0, yMax > 0 ? yMax * 1.15 : 1]).nice()
     .range([M.top + innerH, M.top])
 
-  const lineGen = d3.line().x((p) => xScale(p.elements)).y((p) => yScale(p.maxVM / 1e6))
+  const lineGen = d3.line().x((p) => xScale(p.elements)).y((p) => yScale(p.maxVM / f))
   const xTicks = xScale.ticks(Math.min(5, points.length))
   const yTicks = yScale.ticks(5)
 
@@ -158,16 +138,16 @@ function ConvergenceChart({ points }) {
       </text>
       <text x={14} y={M.top + innerH / 2} textAnchor="middle" className="convergence-axis-label"
         transform={`rotate(-90, 14, ${M.top + innerH / 2})`}>
-        Peak stress (MPa)
+        Peak stress ({unit})
       </text>
 
       <path d={lineGen(points)} className="convergence-line" fill="none" />
       {points.map((p) => (
         <g key={p.elements}>
-          <circle cx={xScale(p.elements)} cy={yScale(p.maxVM / 1e6)} r={4} className="convergence-point" />
-          <text x={xScale(p.elements)} y={yScale(p.maxVM / 1e6) - 10} textAnchor="middle"
+          <circle cx={xScale(p.elements)} cy={yScale(p.maxVM / f)} r={4} className="convergence-point" />
+          <text x={xScale(p.elements)} y={yScale(p.maxVM / f) - 10} textAnchor="middle"
             className="convergence-point-label">
-            {p.label}
+            {p.label}: {fmtStress(p.maxVM)}
           </text>
         </g>
       ))}

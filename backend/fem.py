@@ -1,8 +1,9 @@
+import warnings
+
 import numpy as np
-from scipy.sparse import coo_matrix, lil_matrix
-from scipy.sparse.linalg import spsolve
-from scipy.spatial import Delaunay
-from scipy.spatial import QhullError
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import splu, spsolve
+from scipy.spatial import Delaunay, QhullError
 
 
 GRAVITY = 9.81
@@ -48,30 +49,20 @@ def _D(E: float, nu: float) -> np.ndarray:
     ])
 
 
-def _ke(nodes_e: np.ndarray, D: np.ndarray, t: float = 1.0) -> np.ndarray:
-    gp = [-1 / np.sqrt(3), 1 / np.sqrt(3)]
-    ke = np.zeros((8, 8))
-    for xi in gp:
-        for eta in gp:
-            B, detJ = _B_detJ(nodes_e, xi, eta)
-            ke += B.T @ D @ B * detJ * t
-    return ke
+# Hole diameter as a share of the plate's smaller side, when none is given
+HOLE_FRACTION = {'plate_hole': 0.44, 'beam_hole': 0.56}
+
+
+def _hole_diameter(problem_type, width, height, hole_diameter=None) -> float:
+    return hole_diameter or min(width, height) * HOLE_FRACTION[problem_type]
 
 
 def _active_elements(problem_type: str, elements: np.ndarray,
-                     nodes: np.ndarray, width: float, height: float) -> np.ndarray:
-    if problem_type == 'plate_hole':
+                     nodes: np.ndarray, width: float, height: float,
+                     hole_diameter: float | None = None) -> np.ndarray:
+    if problem_type in HOLE_FRACTION:
         cx, cy = width / 2, height / 2
-        r = min(width, height) * 0.22
-        mask = []
-        for elem in elements:
-            c = nodes[elem].mean(axis=0)
-            mask.append((c[0] - cx) ** 2 + (c[1] - cy) ** 2 > r ** 2)
-        return np.array(mask)
-
-    if problem_type == 'beam_hole':
-        cx, cy = width / 2, height / 2
-        r = height * 0.28
+        r = _hole_diameter(problem_type, width, height, hole_diameter) / 2
         mask = []
         for elem in elements:
             c = nodes[elem].mean(axis=0)
@@ -248,241 +239,249 @@ def _reaction(nodes: np.ndarray, idx, R: np.ndarray, **info) -> dict:
             'moment': float((d[:, 0] * f[:, 1] - d[:, 1] * f[:, 0]).sum())}
 
 
-def _preset_extras(problem_type, nodes, elements, constrained, K, U, F, elem_stress, width, t) -> dict:
-    """Nodal stress components, support forces and area shared by the preset solvers."""
-    used = np.unique(elements)
-    acc, cnt = np.zeros((len(nodes), 3)), np.zeros(len(nodes))
-    for k in range(4):
-        np.add.at(acc, elements[:, k], np.array(elem_stress))
-        np.add.at(cnt, elements[:, k], 1)
-    R = (K @ U - F).reshape(-1, 2)
-    held = np.intersect1d(np.unique(np.array(constrained, dtype=int) // 2), used)
-    if problem_type in ('simply_supported', 'fixed_fixed', 't_beam'):
-        left = nodes[held, 0] < width / 2
-        groups = [('Left support', held[left]), ('Right support', held[~left])]
-    else:
-        groups = [('Support', held)]
-    dx, dy = nodes[elements[0][2]] - nodes[elements[0][0]] if len(elements) else (0, 0)
+def _von_mises(sig: np.ndarray) -> np.ndarray:
+    sx, sy, txy = np.asarray(sig).T
+    return np.sqrt(sx ** 2 - sx * sy + sy ** 2 + 3 * txy ** 2)
+
+
+def _out(a) -> list:
+    """Plain numbers for the reply, rounded to 8 significant digits."""
+    a = np.asarray(a, dtype=float)
+    with np.errstate(divide='ignore'):
+        p = np.where(a == 0, 0, 7 - np.floor(np.log10(np.abs(np.where(a == 0, 1, a)))))
+    f = 10.0 ** np.clip(p, -300, 300)
+    return (np.round(a * f) / f).tolist()
+
+
+def _peak_info(nodes, used, node_vm, points, radius, sharp) -> dict:
+    """The reported peak, and why it might not be trusted.
+
+    points: nodes with a force or support squeezed into a single point. Theory
+    gives infinite stress there, so everything within `radius` of one is left
+    out of the peak (`near_point`). sharp: nodes at the ends of a clamped edge
+    or at an inside corner. Their stress also grows as the mesh is refined, but
+    the real part is stressed most there too, so it is counted and flagged.
+    """
+    near = np.zeros(len(nodes), dtype=bool)
+    for n in points:
+        near |= np.hypot(*(nodes - nodes[n]).T) <= radius
+    counted = used & ~near
+    if not counted.any():
+        counted, near = used, np.zeros(len(nodes), dtype=bool)
+    peak = int(np.argmax(np.where(counted, node_vm, -1)))
+    top = float(node_vm[peak]) if used.any() else 0.0
+    beside = any(np.hypot(*(nodes[peak] - nodes[n])) <= 2 * radius for n in points)
     return {
-        'node_stress': (acc / np.maximum(cnt, 1)[:, None]).tolist(),
-        'reactions': [_reaction(nodes, idx, R, name=name) for name, idx in groups if len(idx)],
-        'area': float(dx * dy * len(elements)),
+        'max_von_mises': top,
+        'max_vm_node_idx': peak if top > 0 else -1,
+        'peak_beside_point': bool(beside and top > 0),
+        'near_point': np.where(near & used)[0].tolist(),
+        'near_point_vm': float(node_vm[near & used].max()) if (near & used).any() else 0.0,
+        'sharp': sorted(int(n) for n in sharp),
     }
+
+
+# ── Rectangular grids: 4-node quadrilateral (Q4) elements, all the same size ──
+
+_CORNERS = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+
+
+class _Grid:
+    """A grid model that can be solved again with some elements removed."""
+
+    def __init__(self, nx, ny, width, height, E, nu, thickness, density, self_weight,
+                 problem_type, load_type, load, custom_loads=None, hole_diameter=None):
+        self.nodes, every = create_mesh(nx, ny, width, height)
+        self.elements = every[_active_elements(problem_type, every, self.nodes, width, height, hole_diameter)]
+        if not len(self.elements):
+            raise ValueError('Nothing is left of the part. Make the hole smaller or the mesh finer')
+        self.nx, self.ny, self.width, self.height = nx, ny, width, height
+        self.t, self.density, self.self_weight = thickness, density, self_weight
+        self.problem_type, self.load_type, self.load = problem_type, load_type, load
+        self.custom_loads = custom_loads
+        self.D = _D(E, nu)
+        corner_xy = self.nodes[self.elements[0]]
+        g = 1 / np.sqrt(3)
+        self.ke = np.zeros((8, 8))
+        for xi, eta in ((-g, -g), (-g, g), (g, -g), (g, g)):
+            B, detJ = _B_detJ(corner_xy, xi, eta)
+            self.ke += B.T @ self.D @ B * detJ * thickness
+        self.B0 = _B_detJ(corner_xy, 0.0, 0.0)[0]
+        # Extending the strains at the four Gauss points out to the corners is,
+        # for a rectangle, the same as evaluating them at the corners.
+        self.Bc = np.array([_B_detJ(corner_xy, xi, eta)[0] for xi, eta in _CORNERS])
+        # Bending gives this element a false shear strain everywhere but its
+        # middle, so shear is read there and used for the whole element.
+        self.Bc[:, 2] = self.B0[2]
+
+    def solve(self, dead=()):
+        """Unit answers for this set of removed elements: load and own weight apart."""
+        live_mask = np.ones(len(self.elements), dtype=bool)
+        live_mask[[i for i in dead if 0 <= i < len(live_mask)]] = False
+        live = self.elements[live_mask]
+        n_dof = 2 * len(self.nodes)
+        constrained, F = _setup_bc_load(self.problem_type, self.nodes, live, n_dof, self.width, self.height,
+                                        self.load, self.load_type, self.custom_loads)
+        W = _weight(self.nodes, live, self.density, self.t) if self.self_weight else np.zeros(n_dof)
+        dofs = np.stack([2 * live, 2 * live + 1], axis=2).reshape(len(live), 8)
+        K = coo_matrix((np.tile(self.ke.ravel(), len(live)),
+                        (np.repeat(dofs, 8, axis=1).ravel(), np.tile(dofs, 8).ravel())),
+                       shape=(n_dof, n_dof)).tocsr()
+        free = np.ones(n_dof, dtype=bool)
+        free[constrained] = False
+        free = np.where(free)[0]
+        U = np.zeros((n_dof, 2))
+        if len(free):
+            rhs = np.column_stack([F, W])[free]
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                try:
+                    U[free] = splu(K[free][:, free].tocsc(), permc_spec='MMD_AT_PLUS_A').solve(rhs)
+                except RuntimeError:  # singular: a piece has come loose
+                    U[:] = np.nan
+        loaded = set((np.nonzero(F)[0] // 2).tolist())
+        lost_load = bool(loaded) and loaded.isdisjoint(live.flatten().tolist())
+        return {'live_mask': live_mask, 'live': live, 'K': K, 'F': F, 'W': W, 'U': U,
+                'constrained': constrained, 'lost_load': lost_load}
+
+    def result(self, sol, factor=1.0) -> dict:
+        nodes, elements = self.nodes, self.elements
+        n_nodes = len(nodes)
+        live, live_mask = sol['live'], sol['live_mask']
+        U = factor * sol['U'][:, 0] + sol['U'][:, 1]
+        F = factor * sol['F'] + sol['W']
+        # A detached piece makes the displacements undefined or absurdly large
+        collapsed = sol['lost_load'] or not np.all(np.isfinite(U)) \
+            or float(np.max(np.abs(U))) > 10 * max(self.width, self.height)
+        if collapsed:
+            U = np.zeros(2 * n_nodes)
+
+        u_e = U.reshape(-1, 2)[elements].reshape(len(elements), 8)
+        eps = u_e @ self.B0.T
+        sig = eps @ self.D
+        eps[~live_mask], sig[~live_mask] = 0, 0
+
+        acc, cnt = np.zeros((n_nodes, 3)), np.zeros(n_nodes)
+        for k in range(4):
+            np.add.at(acc, live[:, k], u_e[live_mask] @ self.Bc[k].T @ self.D)
+            np.add.at(cnt, live[:, k], 1)
+        node_stress = acc / np.maximum(cnt, 1)[:, None]
+        node_vm = _von_mises(node_stress)
+
+        used = cnt > 0
+        dx, dy = nodes[elements[0][2]] - nodes[elements[0][0]]
+        points, sharp = self._special_nodes(sol, used)
+        radius = max(0.15 * min(self.width, self.height), 1.01 * max(dx, dy))
+        R = np.zeros((n_nodes, 2)) if collapsed else (sol['K'] @ U - F).reshape(-1, 2)
+        held = np.intersect1d(np.unique(np.array(sol['constrained'], dtype=int) // 2), np.where(used)[0])
+        if self.problem_type in ('simply_supported', 'fixed_fixed', 't_beam'):
+            left = nodes[held, 0] < self.width / 2
+            groups = [('Left support', held[left]), ('Right support', held[~left])]
+        else:
+            groups = [('Support', held)]
+
+        elem_vm = _von_mises(sig)
+        U_mag = np.hypot(U[0::2], U[1::2])
+        out = {
+            'nx': self.nx, 'ny': self.ny,
+            'element': 'Q4',
+            'nodes': _out(nodes),
+            'elements': elements.tolist(),
+            'node_count': int(used.sum()), 'dofs': int(2 * used.sum()),
+            'displacements': _out(U.reshape(-1, 2)),
+            'von_mises': _out(elem_vm),
+            'node_vm': _out(node_vm),
+            'node_stress': _out(node_stress),
+            'stresses': _out(sig),
+            'strain_mag': _out(np.sqrt((eps ** 2).sum(axis=1))),
+            'max_displacement': float(U_mag.max()),
+            'max_disp_node_idx': int(U_mag.argmax()) if U_mag.max() > 0 else -1,
+            'max_element_vm': float(elem_vm.max()),
+            **_peak_info(nodes, used, node_vm, points, radius, sharp),
+            'reactions': [_reaction(nodes, idx, R, name=name) for name, idx in groups if len(idx)],
+            'area': float(dx * dy * len(live)),
+            'problem_type': self.problem_type,
+            'load_type': self.load_type,
+            'collapsed': bool(collapsed),
+        }
+        return out
+
+    def _special_nodes(self, sol, used):
+        """(nodes with a point force or point support, nodes at sharp corners)"""
+        x, y = self.nodes.T
+        near = lambda px, py: int(np.argmin(np.hypot(x - px, y - py)))
+        w, h = self.width, self.height
+        loaded = np.unique(np.nonzero(sol['F'])[0] // 2)
+        points = set(loaded.tolist()) if self.custom_loads or len(loaded) == 1 else set()
+        sharp = set()
+        if self.problem_type in ('cantilever', 'beam_hole', 'plate_hole'):
+            sharp = {near(0, 0), near(0, h)}
+        elif self.problem_type == 'fixed_fixed':
+            sharp = {near(0, 0), near(0, h), near(w, 0), near(w, h)}
+        elif self.problem_type in ('simply_supported', 't_beam'):
+            points |= set((np.array(sol['constrained']) // 2).tolist()) & set(np.where(used)[0].tolist())
+        # Inside corners of a stepped outline: nodes shared by exactly three elements
+        count = np.bincount(sol['live'].flatten(), minlength=len(self.nodes))
+        sharp |= set(np.where(count == 3)[0].tolist())
+        return points, sharp
+
+
+GRID_MODELS = ('cantilever', 'simply_supported', 'fixed_fixed')
 
 
 def solve_fem(nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5,
               E: float = 200e9, nu: float = 0.3, load: float = -10_000.0,
               problem_type: str = 'cantilever', load_type: str = 'point',
               custom_loads: list | None = None, thickness: float = 1.0,
-              density: float = 0.0, self_weight: bool = False) -> dict:
-
-    nodes, all_elems = create_mesh(nx, ny, width, height)
-    n_nodes = len(nodes)
-    n_dof = 2 * n_nodes
-    D = _D(E, nu)
-
-    mask = _active_elements(problem_type, all_elems, nodes, width, height)
-    elements = all_elems[mask]
-
-    K = lil_matrix((n_dof, n_dof))
-    for elem in elements:
-        ke = _ke(nodes[elem], D, thickness)
-        dofs = [2 * n + d for n in elem for d in range(2)]
-        for i, di in enumerate(dofs):
-            for j, dj in enumerate(dofs):
-                K[di, dj] += ke[i, j]
-    K = K.tocsr()
-
-    constrained, F = _setup_bc_load(problem_type, nodes, elements, n_dof, width, height, load,
-                                     load_type, custom_loads)
-    if self_weight:
-        F += _weight(nodes, elements, density, thickness)
-    free = [i for i in range(n_dof) if i not in set(constrained)]
-
-    U = np.zeros(n_dof)
-    if free:
-        U[free] = spsolve(K[np.ix_(free, free)], F[free])
-
-    elem_vm, elem_stress, elem_strain_mag = [], [], []
-    for elem in elements:
-        u_e = np.array([U[2 * n + d] for n in elem for d in range(2)])
-        B, _ = _B_detJ(nodes[elem], 0.0, 0.0)
-        eps = B @ u_e
-        ex, ey, gxy = float(eps[0]), float(eps[1]), float(eps[2])
-        elem_strain_mag.append(float(np.sqrt(ex ** 2 + ey ** 2 + gxy ** 2)))
-        s = D @ eps
-        sx, sy, txy = float(s[0]), float(s[1]), float(s[2])
-        elem_stress.append([sx, sy, txy])
-        elem_vm.append(float(np.sqrt(sx ** 2 - sx * sy + sy ** 2 + 3 * txy ** 2)))
-
-    # Node-averaged von Mises (smoother than centroid)
-    node_vm_acc = np.zeros(n_nodes)
-    node_cnt    = np.zeros(n_nodes)
-    for i, elem in enumerate(elements):
-        for n in elem:
-            node_vm_acc[n] += elem_vm[i]
-            node_cnt[n] += 1
-    safe_cnt = np.where(node_cnt > 0, node_cnt, 1.0)
-    node_vm = np.where(node_cnt > 0, node_vm_acc / safe_cnt, 0.0)
-
-    displacements = [[float(U[2 * i]), float(U[2 * i + 1])] for i in range(n_nodes)]
-
-    # Locate max-displacement and max-stress nodes for annotations
-    U_mag = np.hypot(U[0::2], U[1::2])
-    max_disp = float(np.max(U_mag))
-    if max_disp > 0:
-        max_disp_node_idx = int(np.argmax(U_mag))
-        max_vm_node_idx   = int(np.argmax(node_vm))
-    else:
-        max_disp_node_idx = -1
-        max_vm_node_idx   = -1
-
-    result = {
-        'nx': nx,
-        'ny': ny,
-        'nodes': nodes.tolist(),
-        'elements': elements.tolist(),
-        'displacements': displacements,
-        'von_mises': elem_vm,
-        'node_vm': node_vm.tolist(),
-        'stresses': elem_stress,
-        'strain_mag': elem_strain_mag,
-        'max_displacement': max_disp,
-        'max_von_mises': float(max(elem_vm)) if elem_vm else 0.0,
-        'max_disp_node_idx': max_disp_node_idx,
-        'max_vm_node_idx':   max_vm_node_idx,
-        'problem_type': problem_type,
-        'load_type': load_type,
-        **_preset_extras(problem_type, nodes, elements, constrained, K, U, F, elem_stress, width, thickness),
-    }
-    if problem_type == 'plate_hole':
-        result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': min(width, height) * 0.22}
-    if problem_type == 'beam_hole':
-        result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': height * 0.28}
-    return result
+              density: float = 0.0, self_weight: bool = False, mesh_density: int = 16,
+              hole_diameter: float | None = None, fillet: float = 0.0) -> dict:
+    """Solve a ready-made model. Plain beams use a grid; models with holes or
+    inside corners use the drawn-shape solver, so holes are truly round."""
+    if problem_type not in GRID_MODELS:
+        return _solve_outline_model(problem_type, width, height, load, hole_diameter, fillet,
+                                    E=E, nu=nu, mesh_density=mesh_density, custom_loads=custom_loads,
+                                    thickness=thickness, density=density, self_weight=self_weight)
+    grid = _Grid(nx, ny, width, height, E, nu, thickness, density, self_weight,
+                 problem_type, load_type, load, custom_loads)
+    return grid.result(grid.solve())
 
 
-def solve_fem_crack_step(
-    nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5,
-    E: float = 200e9, nu: float = 0.3, load: float = -10_000.0,
-    problem_type: str = 'cantilever', load_type: str = 'point',
-    excluded_elements: list | None = None, thickness: float = 1.0,
-    density: float = 0.0, self_weight: bool = False,
-) -> dict:
-    """Like solve_fem but removes specified element indices from the stiffness matrix.
+def solve_fem_crack_step(nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5,
+                         E: float = 200e9, nu: float = 0.3, load: float = -10_000.0,
+                         problem_type: str = 'cantilever', load_type: str = 'point',
+                         excluded_elements: list | None = None, thickness: float = 1.0,
+                         density: float = 0.0, self_weight: bool = False,
+                         hole_diameter: float | None = None) -> dict:
+    """Any model on a grid, with some elements removed. Removed elements stay in
+    the reply with zero stress, so element numbers do not change."""
+    grid = _Grid(nx, ny, width, height, E, nu, thickness, density, self_weight,
+                 problem_type, load_type, load, hole_diameter=hole_diameter)
+    return grid.result(grid.solve(excluded_elements or []))
 
-    The returned elements array is in the same order as a normal solve — excluded
-    elements have zero stress so index consistency with the original mesh is preserved.
-    """
-    nodes, all_elems = create_mesh(nx, ny, width, height)
-    n_nodes = len(nodes)
-    n_dof   = 2 * n_nodes
-    D = _D(E, nu)
 
-    mask     = _active_elements(problem_type, all_elems, nodes, width, height)
-    elements = all_elems[mask]
-    dead     = set(excluded_elements or [])
+# Parts of a result that change from one step of a failure test to the next
+_STEP_KEYS = ('displacements', 'von_mises', 'node_vm', 'node_stress', 'stresses', 'strain_mag',
+              'max_displacement', 'max_disp_node_idx', 'max_element_vm', 'max_von_mises', 'max_vm_node_idx',
+              'peak_beside_point', 'near_point', 'near_point_vm', 'sharp', 'reactions', 'area', 'node_count', 'dofs')
 
-    K = lil_matrix((n_dof, n_dof))
-    for i, elem in enumerate(elements):
-        if i in dead:
-            continue
-        ke   = _ke(nodes[elem], D, thickness)
-        dofs = [2 * n + d for n in elem for d in range(2)]
-        for r, dr in enumerate(dofs):
-            for c, dc in enumerate(dofs):
-                K[dr, dc] += ke[r, c]
-    K = K.tocsr()
 
-    # Only live elements give a node stiffness: a node whose every element has
-    # failed must be constrained too, or the system is singular.
-    live = np.array([e for i, e in enumerate(elements) if i not in dead], dtype=int).reshape(-1, 4)
-    constrained, F = _setup_bc_load(
-        problem_type, nodes, live, n_dof, width, height, load, load_type
-    )
-    loaded_nodes = set((np.nonzero(F)[0] // 2).tolist())
-    if self_weight:
-        F += _weight(nodes, live, density, thickness)
-    free = [i for i in range(n_dof) if i not in set(constrained)]
-
-    U = np.zeros(n_dof)
-    if free:
-        try:
-            U[free] = spsolve(K[np.ix_(free, free)], F[free])
-        except Exception:
-            U[:] = np.nan
-
-    # A detached piece makes the system singular: NaN or absurdly large
-    # displacements. Losing every loaded node means nothing carries the load.
-    lost_load    = bool(loaded_nodes) and loaded_nodes.isdisjoint(live.flatten().tolist())
-    collapsed    = lost_load or not np.all(np.isfinite(U)) \
-        or float(np.max(np.abs(U))) > 10 * max(width, height)
-    if collapsed:
-        U = np.zeros(n_dof)
-
-    n_elem          = len(elements)
-    elem_vm         = [0.0] * n_elem
-    elem_stress     = [[0.0, 0.0, 0.0] for _ in range(n_elem)]
-    elem_strain_mag = [0.0] * n_elem
-
-    for i, elem in enumerate(elements):
-        if i in dead:
-            continue
-        u_e = np.array([U[2 * n + d] for n in elem for d in range(2)])
-        B, _ = _B_detJ(nodes[elem], 0.0, 0.0)
-        eps  = B @ u_e
-        ex, ey, gxy = float(eps[0]), float(eps[1]), float(eps[2])
-        elem_strain_mag[i] = float(np.sqrt(ex ** 2 + ey ** 2 + gxy ** 2))
-        s = D @ eps
-        sx, sy, txy = float(s[0]), float(s[1]), float(s[2])
-        elem_stress[i] = [sx, sy, txy]
-        elem_vm[i]     = float(np.sqrt(sx ** 2 - sx * sy + sy ** 2 + 3 * txy ** 2))
-
-    node_vm_acc = np.zeros(n_nodes)
-    node_cnt    = np.zeros(n_nodes)
-    for i, elem in enumerate(elements):
-        if i in dead:
-            continue
-        for n in elem:
-            node_vm_acc[n] += elem_vm[i]
-            node_cnt[n]    += 1
-    safe_cnt = np.where(node_cnt > 0, node_cnt, 1.0)
-    node_vm  = np.where(node_cnt > 0, node_vm_acc / safe_cnt, 0.0)
-
-    displacements = [[float(U[2 * i]), float(U[2 * i + 1])] for i in range(n_nodes)]
-
-    U_mag = np.hypot(U[0::2], U[1::2])
-    max_disp = float(np.max(U_mag))
-    max_disp_node_idx = int(np.argmax(U_mag)) if max_disp > 0 else -1
-    max_vm_node_idx   = int(np.argmax(node_vm)) if max_disp > 0 else -1
-
-    live_vm = [v for i, v in enumerate(elem_vm) if i not in dead]
-
-    result = {
-        'nx': nx, 'ny': ny,
-        'nodes': nodes.tolist(),
-        'elements': elements.tolist(),
-        'displacements': displacements,
-        'von_mises': elem_vm,
-        'node_vm': node_vm.tolist(),
-        'stresses': elem_stress,
-        'strain_mag': elem_strain_mag,
-        'max_displacement': max_disp,
-        'max_von_mises': float(max(live_vm)) if live_vm else 0.0,
-        'max_disp_node_idx': max_disp_node_idx,
-        'max_vm_node_idx':   max_vm_node_idx,
-        'problem_type': problem_type,
-        'load_type': load_type,
-        'collapsed': collapsed,
-        **_preset_extras(problem_type, nodes, live if len(live) else elements, constrained, K, U, F,
-                         [elem_stress[i] for i in range(n_elem) if i not in dead] if len(live) else elem_stress,
-                         width, thickness),
-    }
-    if problem_type == 'plate_hole':
-        result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': min(width, height) * 0.22}
-    if problem_type == 'beam_hole':
-        result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': height * 0.28}
-    return result
+def run_crack_test(notch: int, yield_strength: float, steps: int = 20, **model) -> dict:
+    """Raise the load from zero in equal steps. After each step, every element
+    whose center is above the yield strength is removed for good."""
+    grid = _Grid(**model)
+    failed, sol, base, out, broke_at = {int(notch)}, None, None, [], None
+    for s in range(steps + 1):
+        sol = sol or grid.solve(failed)
+        data = grid.result(sol, s / steps)
+        if data['collapsed']:
+            broke_at = s
+            break
+        base = base or {k: v for k, v in data.items() if k not in _STEP_KEYS}
+        over = {i for i, v in enumerate(data['von_mises']) if v > yield_strength}
+        if not over <= failed:
+            failed, sol = failed | over, None
+        out.append({'load_factor': s / steps, 'failed': sorted(failed), 'data': {k: data[k] for k in _STEP_KEYS}})
+    return {'base': base, 'steps': out, 'broke_at': None if broke_at is None else broke_at / steps}
 
 
 # ── Custom polygon shapes: quadratic (6-node) triangle elements ──
@@ -503,6 +502,14 @@ def _point_in_polygon(px: float, py: float, poly: np.ndarray) -> bool:
            (px < (xj - xi) * (py - yi) / (yj - yi + 1e-300) + xi):
             inside = not inside
         j = i
+    return inside
+
+
+def _points_in_polygon(px, py, poly: np.ndarray) -> np.ndarray:
+    inside = np.zeros(len(px), dtype=bool)
+    for (xi, yi), (xj, yj) in zip(poly, np.roll(poly, 1, axis=0)):
+        crosses = (yi > py) != (yj > py)
+        inside ^= crosses & (px < (xj - xi) * (py - yi) / (yj - yi + 1e-300) + xi)
     return inside
 
 
@@ -532,12 +539,14 @@ def _check_holes(poly: np.ndarray, holes: list):
                 raise ValueError(f'Hole {i + 1} is too close to another hole')
 
 
-def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
+def triangulate_polygon(points, target_n: int = 16, holes: list | None = None, arcs: list | None = None):
     """Mesh the inside of a closed polygon, minus round holes given as (x, y, r).
 
     Nodes are placed along the edges and hole rims, on rings that grow coarser
     away from each hole, and on a regular grid elsewhere. A Delaunay
-    triangulation is then trimmed to the triangles that lie in the part.
+    triangulation is then trimmed to the triangles that lie in the part. arcs are
+    rounded inside corners (x, y, r) whose outline is already part of points; they
+    only make the mesh finer nearby.
     """
     poly = np.array(points, dtype=float)
     if _polygon_area(poly) < 0:
@@ -556,17 +565,20 @@ def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
         for k, (x2, y2, r2) in enumerate(holes):
             if k != i:
                 gap = min(gap, np.hypot(x - x2, y - y2) - r - r2)
-        rims.append(int(np.clip(np.ceil(2 * np.pi * r / min(step, gap)), 32, 160)))
+        rims.append(int(np.clip(np.ceil(2 * np.pi * r / min(step, gap)), 48, 160)))
+
+    rounds = holes + list(arcs or [])
+    rims += [int(np.clip(np.ceil(2 * np.pi * r / step), 40, 160)) for _, _, r in arcs or []]
+    finest = min([step] + [2 * np.pi * h[2] / n for h, n in zip(rounds, rims)])
 
     def hole_gap(p):
-        return min((np.hypot(p[0] - x, p[1] - y) - r for x, y, r in holes), default=np.inf)
+        return min((abs(np.hypot(p[0] - x, p[1] - y) - r) for x, y, r in rounds), default=np.inf)
 
     boundary_pts = []
 
     def add_edge(p1, p2):
         length = np.hypot(*(p2 - p1))
-        finest = min((2 * np.pi * h[2] / n for h, n in zip(holes, rims)), default=step)
-        if length > max(hole_gap((p1 + p2) / 2), finest):
+        if length > max(hole_gap((p1 + p2) / 2), 1.2 * finest):
             mid = (p1 + p2) / 2
             add_edge(p1, mid); add_edge(mid, p2)
         else:
@@ -574,7 +586,7 @@ def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
 
     for i in range(len(poly)):
         p1, p2 = poly[i], poly[(i + 1) % len(poly)]
-        n = max(2, int(np.ceil(np.hypot(*(p2 - p1)) / step - 1e-9)))
+        n = max(1 if hole_gap((p1 + p2) / 2) < 0.1 * finest else 2, int(np.ceil(np.hypot(*(p2 - p1)) / step - 1e-9)))
         for t in range(n):
             add_edge(p1 + (t / n) * (p2 - p1), p1 + ((t + 1) / n) * (p2 - p1))
 
@@ -582,11 +594,11 @@ def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
         a = 2 * np.pi * (np.arange(n) + turn) / n
         return np.column_stack([x + r * np.cos(a), y + r * np.sin(a)])
 
-    accepted = np.vstack([boundary_pts] + [ring(*h, n) for h, n in zip(holes, rims)])
+    start = np.vstack([boundary_pts] + [ring(*h, n) for h, n in zip(holes, rims)])
 
     # Candidate inside points with the spacing wanted there, finest first
     candidates = []
-    for (x, y, r), n in zip(holes, rims):
+    for (x, y, r), n in zip(rounds, rims):
         space, k = 2 * np.pi * r / n, 1
         rr = r + 0.9 * space
         while space < 0.9 * step and rr < r + 6 * step:
@@ -603,12 +615,23 @@ def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
             y += step
         x += step
 
-    for x, y, space in candidates:
-        if hole_gap((x, y)) < 0.4 * space or not _point_in_polygon(x, y, poly):
-            continue
-        near = min(_edge_distance(x, y, poly) / 0.4, float(np.min(np.hypot(*(accepted - (x, y)).T))) / 0.6)
-        if near > space:
-            accepted = np.vstack([accepted, (x, y)])
+    if candidates:
+        cand = np.array(candidates)
+        gap = np.min([np.hypot(cand[:, 0] - x, cand[:, 1] - y) - r for x, y, r in holes] + [np.full(len(cand), np.inf)], axis=0)
+        cand = cand[(gap >= 0.4 * cand[:, 2]) & _points_in_polygon(cand[:, 0], cand[:, 1], poly)]
+        edge = np.min([_segment_distance(cand[:, :2], poly[i], poly[(i + 1) % len(poly)]) for i in range(len(poly))], axis=0)
+        cand = cand[edge > 0.4 * cand[:, 2]]
+        reach = np.min(np.hypot(cand[:, None, 0] - start[None, :, 0], cand[:, None, 1] - start[None, :, 1]), axis=1)
+        cand = cand[reach > 0.6 * cand[:, 2]]
+    else:
+        cand = np.zeros((0, 3))
+    accepted, n_ok = np.vstack([start, cand[:, :2]]), len(start)
+    for x, y, space in cand:
+        new = accepted[len(start):n_ok]
+        if not len(new) or np.min((new[:, 0] - x) ** 2 + (new[:, 1] - y) ** 2) > (0.6 * space) ** 2:
+            accepted[n_ok] = x, y
+            n_ok += 1
+    accepted = accepted[:n_ok]
 
     all_pts = np.unique(accepted.round(decimals=9), axis=0)
     if len(all_pts) < 3:
@@ -618,20 +641,15 @@ def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
     except QhullError:
         raise ValueError('Shape is degenerate — try a larger or less collinear outline')
 
-    finest = min([step] + [2 * np.pi * h[2] / n for h, n in zip(holes, rims)])
-    valid = []
-    for simplex in tri.simplices:
-        a, b, c = all_pts[simplex]
-        cx, cy = (a + b + c) / 3.0
-        # Rounding can leave hair-thin triangles along slanted edges
-        if _triangle_area(a, b, c) < 1e-5 * finest ** 2:
-            continue
-        if any(np.hypot(cx - x, cy - y) < r * np.cos(np.pi / n) for (x, y, r), n in zip(holes, rims)):
-            continue
-        if _point_in_polygon(cx, cy, poly):
-            valid.append(simplex)
-
-    return all_pts, np.array(valid, dtype=int)
+    tris = tri.simplices
+    a, b, c = (all_pts[tris[:, k]] for k in range(3))
+    mid = (a + b + c) / 3
+    # Rounding can leave hair-thin triangles along slanted edges
+    area = np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])) / 2
+    keep = (area >= 1e-5 * finest ** 2) & _points_in_polygon(mid[:, 0], mid[:, 1], poly)
+    for (x, y, r), n in zip(holes, rims):
+        keep &= np.hypot(mid[:, 0] - x, mid[:, 1] - y) >= r * np.cos(np.pi / n)
+    return all_pts, tris[keep].astype(int)
 
 
 def _quadratic_mesh(corners: np.ndarray, tris: np.ndarray):
@@ -720,7 +738,8 @@ def _outward(place: dict, poly: np.ndarray) -> np.ndarray:
 def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: int = 16,
                        supports: list | None = None, loads: list | None = None,
                        custom_loads: list | None = None, holes: list | None = None,
-                       thickness: float = 1.0, density: float = 0.0, self_weight: bool = False) -> dict:
+                       thickness: float = 1.0, density: float = 0.0, self_weight: bool = False,
+                       arcs: list | None = None) -> dict:
     """Solve a drawn outline with user-chosen supports and loads.
 
     supports: {kind: 'edge'|'corner'|'hole', index, type: 'fixed'|'sliding'}. A
@@ -741,7 +760,7 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
         raise ValueError('Add at least one load')
 
     holes = [tuple(map(float, h)) for h in holes or []]
-    corners, tris = triangulate_polygon(points, target_n=mesh_density, holes=holes)
+    corners, tris = triangulate_polygon(points, target_n=mesh_density, holes=holes, arcs=arcs)
     if len(tris) == 0:
         raise ValueError('Failed to generate a mesh — try a simpler or larger shape')
     nodes, conn, mids = _quadratic_mesh(corners, tris)
@@ -843,7 +862,7 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
     U = np.zeros(n_dof)
     if q:
         T = coo_matrix((vals, (rows, cols)), shape=(n_dof, q)).tocsr()
-        U = T @ spsolve((T.T @ K @ T).tocsc(), T.T @ F)
+        U = T @ spsolve((T.T @ K @ T).tocsc(), T.T @ F, permc_spec='MMD_AT_PLUS_A')
         if not np.all(np.isfinite(U)):
             raise ValueError('This shape could not be solved. Check that its sides do not cross')
 
@@ -851,13 +870,10 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
     u_e = U[dofs]
     def strain_at(L):
         return np.einsum('mij,mj->mi', _t6_B(gradL, L), u_e)
-    def von_mises(sig):
-        sx, sy, txy = sig.T
-        return np.sqrt(sx ** 2 - sx * sy + sy ** 2 + 3 * txy ** 2)
 
     eps = strain_at((1/3, 1/3, 1/3))
     sig = eps @ D
-    elem_vm = von_mises(sig)
+    elem_vm = _von_mises(sig)
 
     # Average the stress components of neighbouring elements at each corner
     acc, cnt = np.zeros((n_corner, 3)), np.zeros(n_corner)
@@ -865,35 +881,120 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
         np.add.at(acc, conn[:, k], strain_at(L) @ D)
         np.add.at(cnt, conn[:, k], 1)
     node_stress = acc / np.maximum(cnt, 1)[:, None]
-    node_vm = von_mises(node_stress)
+    node_vm = _von_mises(node_stress)
     R = (K @ U - F).reshape(-1, 2)
 
     Uc = U[:2 * n_corner].reshape(-1, 2)
     U_mag = np.hypot(*Uc.T)
     moved = float(U_mag.max()) > 0
 
+    # Where theory has no finite stress: point forces and supports, the ends of
+    # clamped edges, and sharp inside corners
+    def corner_node(i):
+        return int(np.argmin(np.hypot(*(corners - poly[i % len(poly)]).T)))
+    points_at = {int(cl['node']) for cl in custom_loads or []}
+    points_at |= {p['nodes'][0] for p in support_out + load_out if p['kind'] == 'corner'}
+    clamped = {int(s['index']) for s in supports if s['kind'] == 'edge' and s['type'] == 'fixed'}
+    n = len(poly)
+    turn = 1 if _polygon_area(poly) > 0 else -1
+    sharp = {corner_node(i) for i in clamped if (i - 1) % n not in clamped} \
+        | {corner_node(i + 1) for i in clamped if (i + 1) % n not in clamped}
+    before, after = poly - np.roll(poly, 1, axis=0), np.roll(poly, -1, axis=0) - poly
+    angle = turn * np.arctan2(before[:, 0] * after[:, 1] - before[:, 1] * after[:, 0], (before * after).sum(axis=1))
+    sharp |= {corner_node(i) for i in np.where(angle < -np.radians(20))[0]}
+    at_corner = used[:n_corner]
+    biggest = float(np.sqrt(area.max() * 2))
+    radius = max(min(0.15 * float(np.min(np.ptp(poly, axis=0))), 0.1 * float(np.sqrt(area.sum()))), 0.5 * biggest)
+
     return {
         'nx': 0,
         'ny': 0,
+        'element': 'T6',
         'nodes': corners.tolist(),
         'elements': conn[:, :3].tolist(),
+        'node_count': int(used.sum()),
         'dofs': int(2 * used.sum()),
-        'displacements': Uc.tolist(),
-        'von_mises': elem_vm.tolist(),
-        'node_vm': node_vm.tolist(),
-        'stresses': sig.tolist(),
-        'strain_mag': np.sqrt((eps ** 2).sum(axis=1)).tolist(),
+        'displacements': _out(Uc),
+        'von_mises': _out(elem_vm),
+        'node_vm': _out(node_vm),
+        'stresses': _out(sig),
+        'strain_mag': _out(np.sqrt((eps ** 2).sum(axis=1))),
         'max_displacement': float(U_mag.max()),
-        'max_von_mises': float(node_vm.max()),
         'max_disp_node_idx': int(U_mag.argmax()) if moved else -1,
-        'max_vm_node_idx': int(node_vm.argmax()) if moved else -1,
+        'max_element_vm': float(elem_vm.max()),
+        **_peak_info(corners, at_corner, node_vm, points_at, radius, sharp),
         'problem_type': 'custom',
         'load_type': 'custom' if custom_loads else 'point',
         'supports': support_out,
-        'node_stress': node_stress.tolist(),
+        'node_stress': _out(node_stress),
         'reactions': [_reaction(nodes, idx, R, kind=s['kind'], index=int(s['index']), type=s['type'])
                       for s, idx in zip(supports, support_nodes) if idx],
         'area': float(area.sum()),
         'holes': [{'cx': x, 'cy': y, 'r': r} for x, y, r in holes],
         'loads': load_out,
     }
+
+
+# ── Ready-made models with holes and inside corners, built as outlines ──
+
+BRACKET_LEG, WEB_SHARE, FLANGE_SHARE = 0.35, 0.25, 0.30
+
+
+def _round_corner(corner, a, b, r):
+    """Points of a fillet at an inside corner whose sides run towards a and b."""
+    corner, a, b = (np.array(p, dtype=float) for p in (corner, a, b))
+    u, v = (a - corner) / np.hypot(*(a - corner)), (b - corner) / np.hypot(*(b - corner))
+    center = corner + r * (u + v)
+    angles = [np.arctan2(*(corner + r * w - center)[::-1]) for w in (u, v)]
+    sweep = (angles[1] - angles[0] + np.pi) % (2 * np.pi) - np.pi
+    arc = [(center + r * np.array([np.cos(angles[0] + sweep * k / 10), np.sin(angles[0] + sweep * k / 10)])).tolist()
+           for k in range(11)]
+    return arc, (float(center[0]), float(center[1]), float(r))
+
+
+def _solve_outline_model(problem_type, w, h, load, hole_diameter=None, fillet=0.0, **solver) -> dict:
+    holes, arcs = [], []
+    named = None
+    if problem_type in HOLE_FRACTION:
+        d = _hole_diameter(problem_type, w, h, hole_diameter)
+        if d > 0.9 * min(w, h):
+            raise ValueError('The hole is too big for this part')
+        holes = [(w / 2, h / 2, d / 2)]
+    if problem_type == 'plate_hole':
+        points = [[0, 0], [w, 0], [w, h], [0, h]]
+        supports = [{'kind': 'edge', 'index': 3, 'type': 'fixed'}]
+        loads = [{'kind': 'edge', 'index': 1, 'fx': abs(load)}]
+    elif problem_type == 'beam_hole':
+        points = [[0, 0], [w, 0], [w, h / 2], [w, h], [0, h]]
+        supports = [{'kind': 'edge', 'index': 4, 'type': 'fixed'}]
+        loads = [{'kind': 'corner', 'index': 2, 'fy': load}]
+    elif problem_type == 'l_bracket':
+        lw, lh = w * BRACKET_LEG, h * BRACKET_LEG
+        inside = [[lw, lh]]
+        if fillet > 0:
+            if fillet > 0.8 * min(w - lw, h - lh):
+                raise ValueError('The corner radius is too big for this part')
+            inside, arc = _round_corner((lw, lh), (w, lh), (lw, h), fillet)
+            arcs = [arc]
+        points = [[0, 0], [w, 0], [w, lh], *inside, [lw, h], [0, h]]
+        supports = [{'kind': 'edge', 'index': len(points) - 2, 'type': 'fixed'}]
+        loads = [{'kind': 'edge', 'index': 1, 'fy': load}]
+    elif problem_type == 't_beam':
+        x1, x2, y = w * (0.5 - WEB_SHARE / 2), w * (0.5 + WEB_SHARE / 2), h * (1 - FLANGE_SHARE)
+        right, left = [[x2, y]], [[x1, y]]
+        if fillet > 0:
+            if fillet > 0.8 * min(x1, y):
+                raise ValueError('The corner radius is too big for this part')
+            right, arc_r = _round_corner((x2, y), (x2, 0), (w, y), fillet)
+            left, arc_l = _round_corner((x1, y), (0, y), (x1, 0), fillet)
+            arcs = [arc_r, arc_l]
+        points = [[x1, 0], [x2, 0], *right, [w, y], [w, h], [0, h], [0, y], *left]
+        supports = [{'kind': 'corner', 'index': 0, 'type': 'fixed'}, {'kind': 'corner', 'index': 1, 'type': 'sliding'}]
+        loads = [{'kind': 'edge', 'index': 3 + len(right), 'fy': load}]
+        named = ('Left support', 'Right support')
+    else:
+        raise ValueError('Unknown model')
+    r = solve_custom_shape(points, supports=supports, loads=loads, holes=holes, arcs=arcs, **solver)
+    for k, reaction in enumerate(r['reactions']):
+        reaction['name'] = named[k] if named else 'Support'
+    return {**r, 'problem_type': problem_type}

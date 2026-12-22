@@ -94,6 +94,9 @@ button:disabled { cursor: default; }
 }
 .btn:hover:not(:disabled), .btn[aria-expanded='true'] { background: var(--fill-2); }
 .btn:disabled { opacity: 0.4; }
+.btn-tool { padding: 0 9px; background: transparent; font-weight: 400; }
+.link { color: var(--link); font-size: inherit; }
+.link:hover { text-decoration: underline; }
 .btn-icon { width: 34px; min-height: 32px; padding: 0; background: transparent; }
 .btn-primary { background: var(--accent); color: #fff; }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
@@ -152,8 +155,9 @@ button:disabled { cursor: default; }
 .fem-tooltip span { color: var(--ink-2); }
 .fem-tooltip b { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 
-.node-load-hit { fill: #fff; stroke: #1d1d1f; stroke-width: 1; cursor: pointer; }
-.node-load-hit:hover { fill: #64b5ff; stroke-width: 2; }
+.node-load-area { cursor: pointer; }
+.node-load-hit { fill: #fff; stroke: #1d1d1f; stroke-width: 1; }
+.node-load-halo { fill: rgba(0, 113, 227, 0.35); stroke: var(--accent); stroke-width: 2; pointer-events: none; }
 .node-load-hit.loaded { fill: var(--accent); stroke: #fff; stroke-width: 2; }
 .load-editor {
   position: absolute;
@@ -235,6 +239,14 @@ button:disabled { cursor: default; }
 .results dt { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
 .results dd { font-size: 17px; line-height: 1.25; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
+.results sup { color: var(--ink-2); font-size: 12px; }
+.results-note { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--ink-2); font-size: 12px; }
+
+/* Numbers from before the latest edit are never shown at full strength */
+.results, .canvas-pane, .row-value { transition: opacity 0.12s; }
+.results.is-outdated, .row-value.is-outdated { opacity: 0.3; }
+.is-outdated .canvas-pane { opacity: 0.4; transition-delay: 0.12s; }
+
 /* ── Sidebar ── */
 .sidebar {
   width: 304px;
@@ -267,6 +279,10 @@ button:disabled { cursor: default; }
   border-top: 1px solid var(--line);
 }
 .row-label { white-space: nowrap; }
+.row-label small { display: block; color: var(--ink-2); font-size: 11px; line-height: 1.2; }
+.row-number { flex-wrap: wrap; }
+.row-message { flex-basis: 100%; margin-top: -4px; color: var(--bad); font-size: 12px; text-align: right; }
+.number-field input[aria-invalid] { box-shadow: 0 0 0 1.500px var(--bad); }
 .row-note { color: var(--ink-2); font-size: 12px; }
 .row-stacked { flex-direction: column; align-items: stretch; gap: 4px; padding-block: 9px; }
 .row-head { display: flex; justify-content: space-between; }
@@ -340,6 +356,9 @@ input[type='range'] { width: 100%; height: 22px; accent-color: var(--accent); }
 
 .fracture { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
 
+.how summary { color: var(--link); cursor: pointer; }
+.how p { margin-top: 6px; color: var(--ink-2); font-size: 12px; }
+
 .hole-row { position: relative; display: flex; align-items: center; padding-right: 6px; }
 .hole-row .row { padding-right: 4px; }
 .reaction { display: grid; text-align: right; }
@@ -394,6 +413,12 @@ input[type='range'] { width: 100%; height: 22px; accent-color: var(--accent); }
 .mark { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .mark-solid { fill: var(--ink); }
 .mark-load { stroke: var(--bad); stroke-width: 2.2; }
+.ruler path { stroke: var(--ink-2); }
+.ruler text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; stroke: var(--canvas); stroke-width: 3; paint-order: stroke; }
+.ruler { pointer-events: none; }
+.size-marks { pointer-events: none; }
+.size-marks path { fill: none; stroke: var(--ink-2); }
+.size-marks text { fill: var(--ink); font-weight: 600; stroke: var(--canvas); paint-order: stroke; }
 .viewbar-title { font-size: 15px; font-weight: 600; line-height: 30px; }
 .canvas-tools {
   position: absolute;
@@ -454,6 +479,20 @@ input[type='range'] { width: 100%; height: 22px; accent-color: var(--accent); }
 .sheet-content { padding: 24px; }
 .sheet h2 { font-size: 20px; font-weight: 600; }
 .sheet-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.sheet.method { width: 720px; }
+.sheet-lead { margin: 14px 0 10px; color: var(--ink-2); }
+.sheet h3 { margin-top: 22px; font-size: 15px; font-weight: 600; }
+.method-list { display: grid; gap: 14px; margin-top: 18px; }
+.method-list dt { font-weight: 600; }
+.method-list dd { color: var(--ink-2); }
+.table-wrap { overflow-x: auto; }
+.sheet table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.sheet th { color: var(--ink-2); font-size: 12px; font-weight: 500; }
+.sheet th, .sheet td { padding: 7px 10px; text-align: right; vertical-align: top; border-bottom: 1px solid var(--line); }
+.sheet th:first-child, .sheet td:first-child { padding-left: 0; text-align: left; }
+.sheet td:not(:first-child) { white-space: nowrap; }
+.sheet td strong, .sheet td small { display: block; font-weight: 600; }
+.sheet td small { color: var(--ink-2); font-size: 11px; font-weight: 400; }
 .sheet.welcome { width: 460px; }
 .welcome .sheet-content { position: relative; padding: 32px 32px 24px; }
 .welcome-close { position: absolute; top: 12px; right: 12px; color: var(--ink-2); }
@@ -491,6 +530,10 @@ input[type='range'] { width: 100%; height: 22px; accent-color: var(--accent); }
 .convergence-point { fill: var(--box); stroke: var(--accent); stroke-width: 2; }
 .convergence-point-label { fill: var(--ink); font-size: 11px; font-weight: 600; }
 
+@media (max-width: 1080px) {
+  .toolbar .btn-text { display: none; }
+}
+
 /* ── Narrow windows: drawing on top, setup below ── */
 @media (max-width: 820px) {
   .toolbar { grid-template-columns: auto 1fr; gap: 8px; padding: 0 8px; }
@@ -501,6 +544,8 @@ input[type='range'] { width: 100%; height: 22px; accent-color: var(--accent); }
   .viewbar .segmented button { padding: 0 9px; }
   .viewbar .busy { font-size: 0; }
   .btn-text { display: none; }
+  .btn-tool { padding: 0 7px; }
+  .toolbar h1 { font-size: 14px; gap: 6px; }
   .workspace { flex-direction: column; overflow-y: auto; }
   .stage { flex: none; min-height: 68dvh; }
   .canvas { min-height: 320px; }

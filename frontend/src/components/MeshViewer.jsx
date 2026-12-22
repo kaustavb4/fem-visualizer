@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, useId, forwardRef, useImperativeHandle } from 'react'
 import * as d3 from 'd3'
-import { NumberRow } from './ui'
-import { contourPaths, planContours, resultField } from '../results'
-import { PROBLEMS, RECT_BEAMS, reactionName, fmtDisp, fmtForce, fmtMass, fmtStress, matchMaterial, yieldPascals } from '../problems'
+import { QuantityRow } from './ui'
+import { SAFETY_TICKS, contourPaths, elementsOver, peakWarning, planContours, resultField, safetyField } from '../results'
+import { PROBLEMS, matchMaterial, pointsUp, reactionName, yieldPascals } from '../problems'
+import { dispUnit, fmtDisp, fmtFactor, fmtForce, fmtLength, fmtMass, fmtMoment, fmtStress, fmtTick, stressUnit } from '../units'
 
 // top/bottom leave room for the callouts, right for the color legend
 const M_FULL    = { top: 92, right: 124, bottom: 116, left: 48 }
@@ -29,21 +30,16 @@ const loadDirectionName = ({ fx, fy, push }) => (push != null ? 'Into the part' 
 
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-// Geometry constants — must match fem.py
+// Share of the width and height taken by the L-bracket's legs, as in fem.py
 const L_BRACKET_LEG_FRAC = 0.35
-const T_BEAM_WEB_FRAC    = 0.25   // web is center 25% of width
-const T_BEAM_FLANGE_FRAC = 0.30   // flange is top 30% of height
-
-// Red → orange → yellow → lime → green  (FoS 0 → 4)
-const FOS_COLORS = ['#ef4444', '#f97316', '#fbbf24', '#a3e635', '#22c55e']
-const fosInterp  = d3.interpolateRgbBasis(FOS_COLORS)
+const T_BEAM_WEB_FRAC = 0.25
 
 const MeshViewer = forwardRef(function MeshViewer({
   meshData, viewMode, dispScale, params, showOriginal, yieldStrength, compact,
   loadType, customLoads, setCustomLoads,
   showVectors, vectorDensity,
   crackMode, crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace,
-  theme, scaleToYield, showPeaks = true, resultType = 'vm', showReactions, animate,
+  theme, scaleTop, units, showPeaks = true, resultType = 'vm', showReactions, animate,
 }, ref) {
   const svgRef          = useRef(null)
   const containerRef    = useRef(null)
@@ -284,19 +280,21 @@ const MeshViewer = forwardRef(function MeshViewer({
       ...(isCustomShape ? [
         ['Mesh', `${meshData.elements.length} six-node triangles`],
         ['Supports', meshData.supports.map((s) => `${s.type} ${s.kind}`).join(', ')],
-        ['Holes', meshData.holes.length ? meshData.holes.map((h) => `${Math.round(h.r * 2000)} mm`).join(', ') : 'None'],
+        ['Holes', meshData.holes.length ? meshData.holes.map((h) => fmtLength(2 * h.r)).join(', ') : 'None'],
         ['Load Direction', meshData.loads.length ? loadDirectionName(meshData.loads[0]) : 'None on edges'],
       ] : [
-        ['Width',  `${params.width.toFixed(2)} m`],
-        ['Height', `${params.height.toFixed(2)} m`],
-        ['Mesh',   `${meshData.nx}×${meshData.ny} Q4 elements`],
+        ['Width',  fmtLength(params.width)],
+        ['Height', fmtLength(params.height)],
+        ...(meshData.holes?.length ? [['Hole diameter', fmtLength(2 * meshData.holes[0].r)]] : []),
+        ...(params.fillet > 0 && !crackMode ? [['Inside corner radius', fmtLength(params.fillet)]] : []),
+        ['Mesh',   meshData.element === 'T6' ? `${meshData.elements.length} six-node triangles` : `${meshData.nx}×${meshData.ny} four-node rectangles`],
       ]),
-      ['Thickness', `${+(params.thickness * 1000).toPrecision(4)} mm`],
-      ['Weight', `${fmtMass(meshData.area * params.thickness * params.density)}${params.self_weight ? ' (included as a load)' : ''}`],
+      ['Thickness', fmtLength(params.thickness)],
+      ['Mass', `${fmtMass(meshData.area * params.thickness * params.density)}${params.self_weight ? ' (its weight is included as a load)' : ''}`],
       ['Load Magnitude', isCustomShape
-        ? meshData.loads.length ? `${Math.hypot(meshData.loads[0].fx, meshData.loads[0].fy).toLocaleString()} N on ${meshData.loads.length} place(s)`
+        ? meshData.loads.length ? `${fmtForce(Math.hypot(meshData.loads[0].fx, meshData.loads[0].fy))} on ${meshData.loads.length} place(s)`
           : `${(customLoads || []).length} custom load(s)`
-        : `${params.load.toLocaleString()} N`],
+        : fmtForce(params.load)],
       ['Load Type',      ltLabel],
     ]
     makeRoom(paramRows.length)
@@ -309,14 +307,16 @@ const MeshViewer = forwardRef(function MeshViewer({
     y += 10
 
     // ── Analysis results ──
-    const kN = (v) => `${(Math.round(v / 10) / 100 || 0).toFixed(2)} kN`
+    const force = (v) => `${v < 0 ? '-' : ''}${fmtForce(v)}`
+    const warning = peakWarning(meshData)
     const resultRows = [
-      ['Max Displacement',      `${(meshData.max_displacement * 1000).toPrecision(4)} mm`],
-      ['Max Von Mises Stress',  `${(meshData.max_von_mises / 1e6).toPrecision(4)} MPa`],
-      ...(meshData.reactions || []).map((r) => [`${reactionName(r)} Force`, `X ${kN(r.fx)}, Y ${kN(r.fy)}`]),
-      ['Nodes',                 meshData.nodes.length.toLocaleString()],
+      ['Max Displacement',      fmtDisp(meshData.max_displacement)],
+      ['Peak Von Mises Stress', fmtStress(meshData.max_von_mises)],
+      ...(warning ? [['Note on the peak', peakWarning(meshData).split(/ and grows| \(/)[0] + ': approximate']] : []),
+      ...(meshData.reactions || []).map((r) => [`${reactionName(r)} Force`, `X ${force(r.fx)}, Y ${force(r.fy)}, moment ${fmtMoment(r.moment)}`]),
+      ['Nodes',                 meshData.node_count.toLocaleString()],
       ['Elements',              meshData.elements.length.toLocaleString()],
-      ['Degrees of Freedom',    (meshData.dofs ?? meshData.nodes.length * 2).toLocaleString()],
+      ['Degrees of Freedom',    meshData.dofs.toLocaleString()],
     ]
     makeRoom(resultRows.length)
     doc.setFont('helvetica', 'bold')
@@ -331,11 +331,11 @@ const MeshViewer = forwardRef(function MeshViewer({
     const yPa = yieldPascals(yieldStrength)
     if (yPa) {
       const minFoS       = yPa / meshData.max_von_mises
-      const failingCount = meshData.von_mises.filter((vm) => vm > yPa).length
+      const failingCount = elementsOver(meshData, yPa).length
       const status       = minFoS >= 1.5 ? 'OK' : minFoS >= 1.0 ? 'MARGINAL' : 'FAIL'
 
       const fosRows = [
-        ['Yield Strength',        `${parseFloat(yieldStrength).toFixed(0)} MPa`],
+        ['Yield Strength',        fmtStress(yPa)],
         ['Min Factor of Safety',  minFoS.toFixed(3)],
         ['Status',                status],
         ['Failing Elements',      failingCount.toString()],
@@ -374,14 +374,13 @@ const MeshViewer = forwardRef(function MeshViewer({
     const drawH = Math.max(60, H - M.top  - M.bottom)
 
     const {
-      nx, ny, nodes, elements, displacements,
-      von_mises, node_vm, strain_mag, stresses,
-      max_von_mises, max_displacement,
-      max_disp_node_idx, max_vm_node_idx,
-      problem_type, hole, load_type, supports, loads,
+      nx, ny, nodes, elements, displacements, von_mises, strain_mag, stresses,
+      max_von_mises, max_displacement, max_disp_node_idx,
+      problem_type, load_type, supports, loads,
     } = meshData
 
     const isCustom = problem_type === 'custom'
+    const fromOutline = !!supports // triangles, with its supports and loads listed in the result
 
     // Measured from the solved mesh, not the inputs, which may already have
     // moved on while the next solve is running.
@@ -402,16 +401,13 @@ const MeshViewer = forwardRef(function MeshViewer({
     const toY = (y) => oy + bH - (y - originY) * sc
     const polyPath = (pts) => `M${pts.map((p) => p.join(',')).join('L')}Z`
 
-    const maxVM   = max_von_mises || 1
     const yieldPa = yieldPascals(yieldStrength)
-    // Scaling to yield keeps the same color for the same stress between
-    // solves; otherwise colors stretch to fill 0..max of the current one.
-    const colorDomainMax = yieldPa && scaleToYield ? yieldPa * 1.15 : maxVM
-
-    const useUndeformed = viewMode === 'undeformed' || viewMode === 'safety' ||
-      (viewMode === 'deformed' && showOriginal) || (crackMode && viewMode === 'stress')
-    const field = resultField(meshData, crackMode ? 'vm' : resultType, colorDomainMax)
-    const fosColorScale = d3.scaleSequential(fosInterp).domain([0, 4]).clamp(true)
+    const safety  = viewMode === 'safety'
+    const useUndeformed = viewMode === 'undeformed' || (viewMode === 'deformed' && showOriginal) || crackMode
+    const field = safety && yieldPa ? safetyField(meshData, yieldPa) : resultField(meshData, crackMode ? 'vm' : resultType, scaleTop)
+    const noStress = !(max_von_mises > 0)
+    const over = yieldPa && field.id === 'vm'
+      ? (crackMode ? elements.filter((_, i) => von_mises[i] > yieldPa) : elementsOver(meshData, yieldPa)) : []
 
     // ── Draw function (called each animation frame) ────────────────
     // waveT: 0..1 progress of the post-solve stress reveal sweep; 1 means
@@ -439,8 +435,8 @@ const MeshViewer = forwardRef(function MeshViewer({
         .attr('id', uid('cb-grad'))
         .attr('x1', '0%').attr('x2', '0%')
         .attr('y1', '100%').attr('y2', '0%')
-      d3.range(13).forEach((i) => {
-        const t = i / 12
+      d3.range(41).forEach((i) => {
+        const t = i / 40
         grad.append('stop').attr('offset', `${t * 100}%`).attr('stop-color', field.color(t))
       })
 
@@ -461,18 +457,6 @@ const MeshViewer = forwardRef(function MeshViewer({
         .attr('markerWidth', 3.5).attr('markerHeight', 3.5).attr('orient', 'auto')
         .append('path').attr('d', 'M0,-3L6,0L0,3Z').attr('fill', 'rgba(255,255,255,0.9)')
 
-      // FoS gradient (only built when safety view is active)
-      if (viewMode === 'safety' && yieldPa) {
-        const fGrad = defs.append('linearGradient')
-          .attr('id', `fos-grad-${instanceId}`)
-          .attr('x1', '0%').attr('x2', '0%').attr('y1', '100%').attr('y2', '0%')
-        FOS_COLORS.forEach((c, i) => {
-          fGrad.append('stop')
-            .attr('offset', `${(i / (FOS_COLORS.length - 1)) * 100}%`)
-            .attr('stop-color', c)
-        })
-      }
-
       const zoomLayer = svg.append('g').attr('class', 'zoom-layer').attr('transform', zoomRef.current)
       const g = zoomLayer.append('g').attr('transform', `translate(${M.left},${M.top})`)
 
@@ -482,34 +466,32 @@ const MeshViewer = forwardRef(function MeshViewer({
 
       /* ── Element hover tooltip (shared by contour & per-element rendering) ── */
       const tip = d3.select(tipRef.current)
-      const tooltipHtml = (idx) => {
-        const vm     = von_mises[idx]
-        const strain = strain_mag ? strain_mag[idx] : null
-        const fos    = yieldPa && vm > 0 ? yieldPa / vm : null
+      const nearest = (event, elem) => {
+        const [mx, my] = d3.pointer(event, g.node())
+        return d3.least(elem, (i) => Math.hypot(pos[i][0] - mx, pos[i][1] - my))
+      }
+      const tooltipHtml = (n, elem) => {
+        const vm = meshData.node_vm[n]
         const line = (name, value) => `<span>${name}</span><b>${value}</b>`
-        const elem = elements[idx]
-        const shown = d3.mean(elem, (n) => field.values[n])
-        return (field.id === 'vm' ? '' : line(field.label, field.format(shown))) +
-          line(field.id === 'vm' ? 'Stress' : 'Overall stress', fmtStress(vm)) +
-          (strain != null ? line('Strain', strain.toExponential(2)) : '') +
-          (fos ? line('Safety factor', fos >= 10 ? Math.round(fos).toLocaleString('en-US') : fos.toFixed(2)) : '')
+        return (['vm', 'safety'].includes(field.id) ? '' : line(field.label, field.format(field.values[n]))) +
+          line('Stress (von Mises)', fmtStress(vm)) +
+          (yieldPa && vm > 0 ? line('Safety factor', fmtFactor(yieldPa / vm)) : '') +
+          line('Displacement', fmtDisp(Math.hypot(...displacements[n]))) +
+          line('Strain', strain_mag[elements.indexOf(elem)].toExponential(2)) +
+          (meshData.near_point.includes(n) ? '<span>At a load or support point: approximate</span><b></b>' : '')
       }
       const bindElementTooltip = (sel) => {
         sel
-          .on('mouseover', (event, elem) => {
-            const idx = elements.indexOf(elem)
-            tip.style('opacity', 1).html(tooltipHtml(idx))
-          })
-          .on('mousemove', (event) => {
+          .on('mousemove', (event, elem) => {
+            tip.style('opacity', 1).html(tooltipHtml(nearest(event, elem), elem))
             const rect = containerRef.current.getBoundingClientRect()
             tip
-              .style('left', `${Math.min(event.clientX - rect.left + 14, rect.width - 180)}px`)
-              .style('top',  `${Math.max(8, event.clientY - rect.top - 76)}px`)
+              .style('left', `${Math.min(event.clientX - rect.left + 14, rect.width - 250)}px`)
+              .style('top',  `${Math.max(8, event.clientY - rect.top - 110)}px`)
           })
           .on('mouseout', () => tip.style('opacity', 0))
         if (canPin) sel.style('cursor', 'pointer').on('click', (event, elem) => {
-          const [mx, my] = d3.pointer(event, g.node())
-          const n = d3.least(elem, (i) => Math.hypot(pos[i][0] - mx, pos[i][1] - my))
+          const n = nearest(event, elem)
           tip.style('opacity', 0)
           setPins((p) => (p.includes(n) ? p.filter((i) => i !== n) : [...p, n]))
         })
@@ -569,27 +551,17 @@ const MeshViewer = forwardRef(function MeshViewer({
           .attr('fill', `url(#${gradId})`)
       }
 
-      /* ── Safety (FoS) rendering ── */
-      if (viewMode === 'safety') {
+      if (safety && !yieldPa) {
         const safeG = g.append('g').attr('class', 'elements-safety')
 
-        if (!yieldPa) {
-          // No yield strength — draw gray mesh with prompt
-          safeG.selectAll('path').data(elements).join('path')
-            .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
-            .attr('fill', C.muted)
-            .attr('stroke', C.hairline).attr('stroke-width', 0.5)
-          gFixed.append('text')
-            .attr('x', drawW / 2).attr('y', -28)
-            .attr('text-anchor', 'middle').attr('fill', C.ink2).attr('font-size', 13)
-            .text('Enter a yield strength to see where this part is safe')
-        } else {
-          const safeSel = safeG.selectAll('path').data(elements).join('path')
-            .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
-            .attr('fill', (_, i) => fosColorScale((von_mises[i] > 0 ? yieldPa / von_mises[i] : 4)))
-            .attr('stroke', 'rgba(0,0,0,0.12)').attr('stroke-width', 0.3)
-          bindElementTooltip(safeSel)
-        }
+        safeG.selectAll('path').data(elements).join('path')
+          .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
+          .attr('fill', C.muted)
+          .attr('stroke', C.hairline).attr('stroke-width', 0.5)
+        gFixed.append('text')
+          .attr('x', drawW / 2).attr('y', -28)
+          .attr('text-anchor', 'middle').attr('fill', C.ink2).attr('font-size', 13)
+          .text('Enter a yield strength to see where this part is safe')
 
       /* ── Stress rendering ── */
       } else if (viewMode === 'undeformed') {
@@ -614,8 +586,8 @@ const MeshViewer = forwardRef(function MeshViewer({
           cg.append('path').attr('d', d).attr('fill', fill)
         })
 
-        if (yieldPa && field.id === 'vm') {
-          g.append('g').selectAll('path').data(elements.filter((_, i) => von_mises[i] > yieldPa)).join('path')
+        if (over.length > 0) {
+          g.append('g').selectAll('path').data(over).join('path')
             .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
             .attr('class', 'fos-fail-elem')
             .attr('fill', 'rgba(220,38,38,0.45)').attr('stroke', '#ef4444').attr('stroke-width', 0.8)
@@ -663,14 +635,6 @@ const MeshViewer = forwardRef(function MeshViewer({
           .attr('stroke-linejoin', 'miter').attr('stroke-linecap', 'round')
       }
 
-      /* ── Hole outline ── */
-      if (hole && useUndeformed) {
-        g.append('circle')
-          .attr('cx', toX(hole.cx)).attr('cy', toY(hole.cy)).attr('r', hole.r * sc)
-          .attr('fill', C.bg)
-          .attr('stroke', C.hairline).attr('stroke-width', 1.5)
-      }
-
       /* ── Boundary conditions ── */
       const bcG = g.append('g').attr('class', 'bc')
 
@@ -713,20 +677,20 @@ const MeshViewer = forwardRef(function MeshViewer({
         bcG.append('circle').attr('cx', sx + 5).attr('cy', sy_ + 16).attr('r', 3).attr('fill', C.ink)
       }
 
-      if (['cantilever', 'beam_hole', 'plate_hole'].includes(problem_type)) {
+      if (!fromOutline && ['cantilever', 'beam_hole', 'plate_hole'].includes(problem_type)) {
         leftWall()
-      } else if (problem_type === 'simply_supported') {
+      } else if (!fromOutline && problem_type === 'simply_supported') {
         drawPin(0, 0); drawRoller(geomW, 0)
       } else if (problem_type === 'fixed_fixed') {
         leftWall(); rightWall()
-      } else if (problem_type === 'l_bracket') {
+      } else if (!fromOutline && problem_type === 'l_bracket') {
         drawWall(ox, oy - 2, toX(geomW * L_BRACKET_LEG_FRAC), oy - 2, 0, -1)
-      } else if (problem_type === 't_beam') {
+      } else if (!fromOutline && problem_type === 't_beam') {
         const webX1 = geomW * (0.5 - T_BEAM_WEB_FRAC / 2)
         const webX2 = geomW * (0.5 + T_BEAM_WEB_FRAC / 2)
         drawPin(webX1, 0)
         drawRoller(webX2, 0)
-      } else if (isCustom) {
+      } else if (fromOutline) {
         supports.forEach(({ kind, type, nodes: on, outward }) => {
           if (kind === 'hole') {
             const rim = on.map((n) => pos[n])
@@ -809,7 +773,7 @@ const MeshViewer = forwardRef(function MeshViewer({
         .attr('stroke', C.bg).attr('stroke-width', 3).attr('paint-order', 'stroke')
         .text(text)
 
-      const up = params.load > 0
+      const up = pointsUp(params.load)
 
       // Vertical load at one spot; the arrow always ends on the part.
       const drawVertical = ([x, y], text) => {
@@ -838,19 +802,22 @@ const MeshViewer = forwardRef(function MeshViewer({
       if (loadType === 'custom') {
         (customLoads || []).forEach((l) => drawCustomLoadArrow(l.node, l.fx, l.fy))
 
-      } else if (isRectDistributed || problem_type === 't_beam') {
+      } else if (!fromOutline && !params.load) {
+        // Nothing to draw without a force
+
+      } else if (!fromOutline && (isRectDistributed || problem_type === 't_beam')) {
         drawSpread(spread)
 
-      } else if (problem_type === 'cantilever' || problem_type === 'beam_hole') {
+      } else if (!fromOutline && (problem_type === 'cantilever' || problem_type === 'beam_hole')) {
         drawVertical(nodeNear(geomW, geomH / 2), total)
 
-      } else if (problem_type === 'simply_supported') {
+      } else if (!fromOutline && problem_type === 'simply_supported') {
         drawVertical(nodeNear(geomW / 2, geomH), total)
 
-      } else if (problem_type === 'fixed_fixed') {
+      } else if (!fromOutline && problem_type === 'fixed_fixed') {
         drawVertical(nodeNear(geomW / 2, geomH / 2), total)
 
-      } else if (problem_type === 'plate_hole') {
+      } else if (!fromOutline && problem_type === 'plate_hole') {
         d3.range(5).forEach((k) => {
           const [x, y] = nodeNear(geomW, (k / 4) * geomH)
           drawArrow(x + 2, y, x + arrowLen, y)
@@ -858,10 +825,10 @@ const MeshViewer = forwardRef(function MeshViewer({
         const [x, y] = nodeNear(geomW, geomH)
         label(x + arrowLen / 2, y - 14, total)
 
-      } else if (problem_type === 'l_bracket') {
+      } else if (!fromOutline && problem_type === 'l_bracket') {
         drawVertical(nodeNear(geomW, (geomH * L_BRACKET_LEG_FRAC) / 2), total)
 
-      } else if (isCustom) {
+      } else if (fromOutline) {
         loads.forEach(({ kind, nodes: on, fx, fy, outward, push }, li) => {
           const mag = Math.hypot(fx, fy)
           if (mag === 0) return
@@ -921,20 +888,40 @@ const MeshViewer = forwardRef(function MeshViewer({
       if (loadType === 'custom' && typeof setCustomLoads === 'function') {
         const loadedSet = new Set((customLoads || []).map((l) => l.node))
         const hitG = g.append('g').attr('class', 'node-load-hit-layer')
-        hitG.selectAll('circle').data(nodes.map((_, i) => i)).join('circle')
+        // Clicking anywhere near a dot picks the closest one, so the dots can
+        // stay small without being hard to hit
+        const finder = d3.Delaunay.from(pos)
+        const closest = (event) => {
+          const [mx, my] = d3.pointer(event, g.node())
+          const i = finder.find(mx, my)
+          return Math.hypot(pos[i][0] - mx, pos[i][1] - my) < 24 ? i : -1
+        }
+        hitG.append('rect')
+          .attr('x', ox - 24).attr('y', oy - 24).attr('width', bW + 48).attr('height', bH + 48)
+          .attr('fill', 'transparent').attr('class', 'node-load-area')
+        const dots = hitG.selectAll('circle').data(nodes.map((_, i) => i)).join('circle')
           .attr('cx', (i) => pos[i][0])
           .attr('cy', (i) => pos[i][1])
-          .attr('r', (i) => loadedSet.has(i) ? 5.5 : 3.5)
+          .attr('r', (i) => (loadedSet.has(i) ? 6 : Math.max(2, Math.min(3.5, 60 / Math.sqrt(nodes.length)))))
           .attr('class', (i) => `node-load-hit${loadedSet.has(i) ? ' loaded' : ''}`)
-          .on('click', (event, i) => {
+        const halo = hitG.append('circle').attr('r', 9).attr('class', 'node-load-halo').style('opacity', 0)
+        dots.style('pointer-events', 'none')
+        hitG
+          .on('mousemove', (event) => {
+            const i = closest(event)
+            halo.style('opacity', i < 0 ? 0 : 1)
+            if (i >= 0) halo.attr('cx', pos[i][0]).attr('cy', pos[i][1])
+          })
+          .on('mouseleave', () => halo.style('opacity', 0))
+          .on('click', (event) => {
+            const i = closest(event)
+            if (i < 0) return
             event.stopPropagation()
             const rect = containerRef.current.getBoundingClientRect()
-            const screenX = event.clientX - rect.left
-            const screenY = event.clientY - rect.top
             if (!(customLoads || []).some((l) => l.node === i)) {
               setCustomLoads([...(customLoads || []), { node: i, fx: 0, fy: -10000 }])
             }
-            setEditingLoad({ node: i, x: screenX, y: screenY })
+            setEditingLoad({ node: i, x: event.clientX - rect.left, y: event.clientY - rect.top })
           })
       }
 
@@ -957,7 +944,7 @@ const MeshViewer = forwardRef(function MeshViewer({
       }
 
       /* ── Annotation callouts ── */
-      if (showPeaks && !compact && max_displacement > 0 && ['stress', 'deformed'].includes(viewMode) && !showOriginal) {
+      if (showPeaks && !compact && max_displacement > 0 && !noStress && ['stress', 'deformed'].includes(viewMode) && !showOriginal) {
         const annotG = g.append('g').attr('class', 'annotations')
         const placed = []
 
@@ -965,6 +952,7 @@ const MeshViewer = forwardRef(function MeshViewer({
         const drawCallout = (nodeIdx, name, value, shift) => {
           if (nodeIdx < 0 || nodeIdx >= nodes.length) return
           const [px, py] = pos[nodeIdx]
+          name = W < 500 ? name.replace(' (von Mises)', '').replace('Largest d', 'D') : name
           const boxW = Math.max(name.length * 6.3, value.length * 7.8) + 22
           const boxH = 40
           const above = py < oy + bH / 2
@@ -975,7 +963,7 @@ const MeshViewer = forwardRef(function MeshViewer({
           const minX = 8 - M.left, maxX = drawW - boxW + 16
           let bx = Math.max(minX, Math.min(maxX, px + shift - boxW / 2))
           const clash = placed.find((b) => b.above === above && Math.abs(b.bx - bx) < Math.max(b.boxW, boxW) + 8)
-          if (clash) bx = clash.bx - boxW - 8 >= minX ? clash.bx - boxW - 8 : clash.bx + clash.boxW + 8
+          if (clash) bx = clash.bx - boxW - 8 >= minX ? clash.bx - boxW - 8 : Math.min(clash.bx + clash.boxW + 8, drawW + M.right - boxW - 6)
           placed.push({ bx, boxW, above })
 
           annotG.append('line')
@@ -993,8 +981,9 @@ const MeshViewer = forwardRef(function MeshViewer({
             .attr('fill', '#ffffff').attr('stroke', '#1d1d1f').attr('stroke-width', 2)
         }
 
-        drawCallout(max_disp_node_idx, 'Moves most', fmtDisp(max_displacement), 70)
-        if (field.peakNode >= 0) drawCallout(field.peakNode, field.peak, field.format(field.peakValue), -70)
+        drawCallout(max_disp_node_idx, 'Largest displacement', fmtDisp(max_displacement), 70)
+        if (field.peakNode >= 0) drawCallout(field.peakNode, field.peak,
+          `${field.format(field.peakValue)}${meshData.sharp.includes(field.peakNode) ? ' (approx.)' : ''}`, -70)
       }
 
       /* ── Support forces ── */
@@ -1008,11 +997,14 @@ const MeshViewer = forwardRef(function MeshViewer({
           rG.append('line')
             .attr('x1', px - dx * 52).attr('y1', py - dy * 52).attr('x2', px - dx * 4).attr('y2', py - dy * 4)
             .attr('stroke', C.react).attr('stroke-width', 3).attr('marker-end', `url(#${uid('arr-react')})`)
+          const text = fmtForce(mag)
+          const half = text.length * 3.6
           rG.append('text')
-            .attr('x', Math.max(28 - M.left, px - dx * 60)).attr('y', py - dy * 60 + (dy < -0.3 ? 12 : dy > 0.3 ? -4 : -10)).attr('text-anchor', 'middle')
+            .attr('x', Math.max(half + 8 - M.left, Math.min(drawW + M.right - half - 8, px - dx * 60)))
+            .attr('y', py - dy * 60 + (dy < -0.3 ? 12 : dy > 0.3 ? -4 : -10)).attr('text-anchor', 'middle')
             .attr('fill', C.react).attr('font-size', 12).attr('font-weight', 600)
             .attr('stroke', C.bg).attr('stroke-width', 3).attr('paint-order', 'stroke')
-            .text(fmtForce(mag))
+            .text(text)
         })
       }
 
@@ -1037,21 +1029,23 @@ const MeshViewer = forwardRef(function MeshViewer({
       }
 
       /* ── Colorbar ── */
-      if (viewMode !== 'undeformed' && (viewMode !== 'safety' || yieldPa)) {
-        const safety = viewMode === 'safety'
+      const empty = field.id === 'disp' ? !(max_displacement > 0) : noStress
+      if (viewMode !== 'undeformed' && (!safety || yieldPa) && empty) {
+        gFixed.append('text')
+          .attr('x', drawW / 2).attr('y', drawH + 40).attr('text-anchor', 'middle')
+          .attr('fill', C.ink2).attr('font-size', 13).text('No load, so there is no stress to show')
+      } else if (viewMode !== 'undeformed' && (!safety || yieldPa)) {
         const cbW = 10
         const cbH = Math.min(drawH, compact ? 160 : 240)
         const cbX = drawW + M.right - (compact ? 50 : 66)
         const cbY = (drawH - cbH) / 2
-        const low = safety ? 0 : field.lo
-        const top = safety ? 4 : field.hi
+        const [low, top] = [field.lo, field.hi]
         const cbScale = d3.scaleLinear().domain([low, top]).range([cbY + cbH, cbY])
-        const unit = field.id === 'disp'
-          ? top >= 1e-4 ? ['mm', 1e-3] : ['µm', 1e-6]
-          : top >= 1e6 ? ['MPa', 1e6] : ['kPa', 1e3]
-        const tick = safety
-          ? (v) => (v === 4 ? '4+' : String(v))
-          : (v) => Number((v / unit[1]).toPrecision(3)).toLocaleString('en-US')
+        const unit = field.id === 'disp' ? dispUnit(top) : stressUnit(top)
+        const ticks = safety
+          ? SAFETY_TICKS.map((f) => [Math.log(f), f === 1000 ? '1,000+' : String(f)])
+          : d3.range(5).map((i) => low + (i / 4) * (top - low)).map((v, i) => [
+            v, `${i === 4 && field.peakValue > top * 1.001 ? '≥' : ''}${fmtTick(v, unit[1])}`])
 
         gFixed.append('text')
           .attr('x', cbX).attr('y', cbY - 14)
@@ -1059,16 +1053,16 @@ const MeshViewer = forwardRef(function MeshViewer({
           .text(safety ? 'Safety' : unit[0])
         gFixed.append('rect')
           .attr('x', cbX).attr('y', cbY).attr('width', cbW).attr('height', cbH).attr('rx', cbW / 2)
-          .attr('fill', `url(#${uid(safety ? 'fos-grad' : 'cb-grad')})`)
-        d3.range(5).map((i) => low + (i / 4) * (top - low)).forEach((v) => {
+          .attr('fill', `url(#${uid('cb-grad')})`)
+        ticks.forEach(([v, text]) => {
           gFixed.append('text')
             .attr('x', cbX + cbW + 8).attr('y', cbScale(v) + 4)
             .attr('fill', C.ink2).attr('font-size', 11)
-            .text(tick(v))
+            .text(text)
         })
 
-        const limit = safety ? 1 : field.id === 'vm' ? yieldPa : null
-        if (limit <= top && limit > 0) {
+        const limit = safety ? 0 : field.id === 'vm' ? yieldPa : null
+        if (limit !== null && limit <= top * (1 + 1e-9) && limit >= low) {
           const ty = cbScale(limit)
           gFixed.append('line')
             .attr('x1', cbX - 5).attr('y1', ty).attr('x2', cbX + cbW + 5).attr('y2', ty)
@@ -1084,6 +1078,13 @@ const MeshViewer = forwardRef(function MeshViewer({
       if (showVectors && stresses?.length > 0 && ['stress', 'deformed'].includes(viewMode)) {
         const vecG     = g.append('g').attr('class', 'stress-vectors')
         const maxVM    = max_von_mises || 1
+        const key = gFixed.append('g').attr('transform', `translate(${drawW + M.right - 296}, ${drawH + M.bottom - 32})`)
+        key.append('rect').attr('width', 286).attr('height', 24).attr('rx', 7).attr('fill', '#33363c')
+        ;[['rgba(255,255,255,0.9)', 'Pulled', 10], ['rgb(130,185,255)', 'Squeezed', 74]].forEach(([color, text, x]) => {
+          key.append('line').attr('x1', x).attr('x2', x + 14).attr('y1', 12).attr('y2', 12).attr('stroke', color).attr('stroke-width', 2.5)
+          key.append('text').attr('x', x + 18).attr('y', 16).attr('fill', '#fff').attr('font-size', 11).text(text)
+        })
+        key.append('text').attr('x', 160).attr('y', 16).attr('fill', '#fff').attr('font-size', 11).text('Longer = more stress')
         const density  = vectorDensity ?? 2
         // Arrow length scaled to roughly 70% of average element dimension
         const avgElemSize = Math.sqrt((bW * bH) / Math.max(elements.length, 1))
@@ -1097,11 +1098,13 @@ const MeshViewer = forwardRef(function MeshViewer({
 
           // Max principal stress magnitude and direction
           const R      = Math.sqrt(((sx - sy) / 2) ** 2 + txy ** 2)
-          const sigma1 = (sx + sy) / 2 + R
-          const len    = (Math.abs(sigma1) / maxVM) * maxArrowLen
+          // Whichever principal stress is larger: pull (+R) or squeeze (−R)
+          const mean   = (sx + sy) / 2
+          const sigma  = mean >= 0 ? mean + R : mean - R
+          const len    = (Math.abs(sigma) / maxVM) * maxArrowLen
           if (len < 1.5) return
 
-          const theta = 0.5 * Math.atan2(2 * txy, sx - sy)  // angle from x-axis
+          const theta = 0.5 * Math.atan2(2 * txy, sx - sy) + (sigma < 0 ? Math.PI / 2 : 0)  // angle from x-axis
 
           // Centroid in screen space
           const cx = elem.reduce((sum, n) => sum + pos[n][0], 0) / elem.length
@@ -1111,10 +1114,14 @@ const MeshViewer = forwardRef(function MeshViewer({
           const dx = Math.cos(theta) * len
           const dy = -Math.sin(theta) * len
 
+          // A dark line underneath keeps arrows readable on pale colors
+          vecG.append('line')
+            .attr('x1', cx).attr('y1', cy).attr('x2', cx + dx).attr('y2', cy + dy)
+            .attr('stroke', 'rgba(0,0,0,0.45)').attr('stroke-width', 2.6)
           vecG.append('line')
             .attr('x1', cx).attr('y1', cy)
             .attr('x2', cx + dx).attr('y2', cy + dy)
-            .attr('stroke', sigma1 > 0 ? 'rgba(255,255,255,0.82)' : 'rgba(160,200,255,0.82)')
+            .attr('stroke', sigma > 0 ? 'rgba(255,255,255,0.82)' : 'rgb(130,185,255)')
             .attr('stroke-width', 1.1)
             .attr('marker-end', `url(#arr-vec-${instanceId})`)
         })
@@ -1122,10 +1129,11 @@ const MeshViewer = forwardRef(function MeshViewer({
 
       /* ── Caption ── */
       const caption = [
-        !compact && W > 500 && ['stress', 'deformed'].includes(viewMode) && field.label,
-        isCustom ? `${elements.length} triangles` : `${+geomW.toPrecision(4)} × ${+geomH.toPrecision(4)} m`,
-        !isCustom && `${nx} × ${ny} mesh`,
-        !useUndeformed && max_displacement > 0 && `movement shown ×${Math.round(animDispScale).toLocaleString('en-US')}`,
+        !compact && W > 500 && viewMode !== 'undeformed' && field.label,
+        isCustom ? `${elements.length} triangles` : `${fmtLength(geomW)} × ${fmtLength(geomH)}`,
+        !isCustom && (fromOutline ? `${elements.length} triangles` : `${nx} × ${ny} mesh`),
+        useUndeformed ? 'shown without bending'
+          : max_displacement > 0 && `movement shown ×${Math.round(animDispScale).toLocaleString('en-US')}`,
       ].filter(Boolean).join('  ·  ')
       gFixed.append('text')
         .attr('x', compact ? drawW / 2 : -M.left + 16).attr('y', drawH + M.bottom - 14)
@@ -1195,8 +1203,8 @@ const MeshViewer = forwardRef(function MeshViewer({
         animFrameRef.current = null
       }
     }
-  }, [meshData, viewMode, dispScale, params, showOriginal, yieldStrength, compact, loadType, customLoads, showVectors, vectorDensity, crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace,
-    crackMode, theme, scaleToYield, showPeaks, size, resultType, showReactions, animate, pins, canPin])
+  }, [meshData, viewMode, dispScale, params, showOriginal, yieldStrength, compact, loadType, customLoads, units, showVectors, vectorDensity, crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace,
+    crackMode, theme, scaleTop, showPeaks, size, resultType, showReactions, animate, pins, canPin])
 
   const editingEntry = editingLoad && (customLoads || []).find((l) => l.node === editingLoad.node)
 
@@ -1227,10 +1235,8 @@ const MeshViewer = forwardRef(function MeshViewer({
       {loadType === 'custom' && editingEntry && (
         <div className="load-editor" style={editorPos}>
           <h3>Load at this point</h3>
-          <NumberRow label="Right (+) / left (−)" unit="kN" step={1} value={editingEntry.fx / 1000}
-            onChange={(v) => patchLoad({ fx: v * 1000 })} />
-          <NumberRow label="Up (+) / down (−)" unit="kN" step={1} value={editingEntry.fy / 1000}
-            onChange={(v) => patchLoad({ fy: v * 1000 })} />
+          <QuantityRow kind="force" label="Right" note="Minus is left" value={editingEntry.fx} onChange={(fx) => patchLoad({ fx })} />
+          <QuantityRow kind="force" label="Up" note="Minus is down" value={editingEntry.fy} onChange={(fy) => patchLoad({ fy })} />
           <div className="load-editor-actions">
             <button className="btn btn-destructive" onClick={removeLoad}>Remove</button>
             <button className="btn btn-primary" onClick={() => setEditingLoad(null)}>Done</button>

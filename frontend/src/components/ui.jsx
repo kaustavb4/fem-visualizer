@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { inputUnit } from '../units'
 
 const ICONS = {
   open:    'M2.5 6V4.5a1.5 1.5 0 0 1 1.5-1.5h3l1.7 2H14A1.5 1.5 0 0 1 15.500 6.500v7A1.500 1.500 0 0 1 14 15H4a1.500 1.500 0 0 1-1.500-1.500V6Z',
@@ -6,6 +7,7 @@ const ICONS = {
   share:   'M9 11V2.500M6 5.200 9 2.300l3 2.900M6 7.500H4.500V15.500h9V7.500H12',
   sun:     'M9 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM9 1.500v1.500M9 15v1.500M1.500 9H3M15 9h1.500M3.700 3.700l1 1M13.300 13.300l1 1M3.700 14.300l1-1M13.300 4.700l1-1',
   moon:    'M15 10.700A6.500 6.500 0 0 1 7.300 3 6.500 6.500 0 1 0 15 10.700Z',
+  home:    'M3 8.500 9 3l6 5.500M4.500 7.500V15h9V7.500',
   help:    'M9 16A7 7 0 1 0 9 2a7 7 0 0 0 0 14ZM7 7.200a2 2 0 1 1 2.900 1.800c-.6.300-.9.700-.9 1.300M9 12.500v.1',
   options: 'M2.500 5.500h6M12.500 5.500h3M2.500 12.500h3M9.500 12.500h6M10.500 3.500a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM7.500 10.500a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z',
   fit:     'M3 6.500V3h3.500M11.500 3H15v3.500M15 11.500V15h-3.500M6.500 15H3v-3.500',
@@ -15,6 +17,7 @@ const ICONS = {
   undo:    'M6 3.500 3 6.500l3 3M3.300 6.500H11a3.800 3.800 0 0 1 0 7.600H7',
   redo:    'M12 3.500l3 3-3 3M14.700 6.500H7a3.800 3.800 0 0 0 0 7.600h4',
   close:   'M5 5l8 8M13 5l-8 8',
+  book:    'M3 3.500h4.500A1.500 1.500 0 0 1 9 5v9.500a1.500 1.500 0 0 0-1.500-1.500H3v-9.500ZM15 3.500h-4.500A1.500 1.500 0 0 0 9 5v9.500a1.500 1.500 0 0 1 1.500-1.500H15v-9.500Z',
   chevron: 'M7 4.500 11.500 9 7 13.500',
   pencil:  'M3 15l.8-3.300L12 3.500l2.500 2.500-8.200 8.200L3 15Z',
   trash:   'M3.500 5h11M7 5V3h4v2M5 5l.6 10h6.800L13 5',
@@ -66,42 +69,78 @@ export function Row({ label, stacked, children }) {
   )
 }
 
+const tidy = (v) => (typeof v === 'number' && Number.isFinite(v) ? +v.toPrecision(6) : v)
+
 // Keeps what is being typed in local state and only passes on valid numbers,
-// so a half-typed value never reaches the solver. Out-of-range values are
-// pulled back into range when the field loses focus.
-export function NumberRow({ label, unit, value, onChange, min = -Infinity, max = Infinity, step = 'any', integer, optional, placeholder }) {
+// so a half-typed or impossible value never reaches the solver. A value that
+// can't be used says why, and goes back to the last good one on leaving.
+export function NumberRow({ label, note, unit, value, onChange, min = -Infinity, max = Infinity, step = 1, integer, optional, placeholder, rule }) {
   const id = useId()
   const [draft, setDraft] = useState(null)
+  const [reverted, setReverted] = useState(null)
+  const shown = tidy(value)
+  useEffect(() => {
+    if (!reverted) return
+    const t = setTimeout(() => setReverted(null), 8000)
+    return () => clearTimeout(t)
+  }, [reverted])
 
-  const parse = (text) => {
-    const n = integer ? parseInt(text, 10) : parseFloat(text)
-    return Number.isFinite(n) ? n : null
+  const check = (text) => {
+    const n = Number(text.trim().replace(',', '.').replace('−', '-'))
+    if (text.trim() === '' || !Number.isFinite(n)) return ['Enter a number.']
+    if (integer && !Number.isInteger(n)) return ['Enter a whole number.']
+    const u = unit ? ` ${unit}` : ''
+    const slack = 1e-9 * Math.abs(n)
+    if (n < min - slack || n > max + slack) {
+      return [rule ?? (n < min ? `Must be at least ${tidy(min).toLocaleString('en-US')}${u}.` : `Must be ${tidy(max).toLocaleString('en-US')}${u} or less.`)]
+    }
+    return [null, n]
   }
+  const problem = draft === null || (optional && draft === '') ? null : check(draft)[0]
+  const message = problem ?? reverted
+
   const handleChange = (e) => {
     const text = e.target.value
     setDraft(text)
+    setReverted(null)
     if (optional && text === '') { onChange(''); return }
-    const n = parse(text)
-    if (n !== null && n >= min && n <= max) onChange(n)
+    const [bad, n] = check(text)
+    if (!bad) onChange(n)
   }
   const handleBlur = () => {
-    const n = draft === null ? null : parse(draft)
-    if (n !== null && (n < min || n > max)) onChange(Math.min(max, Math.max(min, n)))
+    if (problem) setReverted(`${problem} Kept ${shown === '' ? 'it empty' : `${shown}${unit ? ` ${unit}` : ''}`}.`)
     setDraft(null)
+  }
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter') e.currentTarget.blur()
+    const dir = { ArrowUp: 1, ArrowDown: -1 }[e.key]
+    if (!dir || typeof shown !== 'number') return
+    e.preventDefault()
+    setDraft(null)
+    setReverted(null)
+    onChange(Math.min(max, Math.max(min, tidy(shown + dir * step))))
   }
 
   return (
-    <div className="row">
-      <label className="row-label" htmlFor={id}>{label}</label>
+    <div className={`row row-number${problem ? ' is-invalid' : ''}`}>
+      <label className="row-label" htmlFor={id}>{label}{note && <small>{note}</small>}</label>
       <span className="number-field">
-        <input id={id} type="number" inputMode="decimal" step={step}
-          min={Number.isFinite(min) ? min : undefined} max={Number.isFinite(max) ? max : undefined}
-          value={draft ?? value} placeholder={placeholder}
-          onChange={handleChange} onBlur={handleBlur}
-          onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+        <input id={id} type="text" inputMode="decimal" autoComplete="off" value={draft ?? shown} placeholder={placeholder}
+          aria-invalid={problem ? true : undefined} aria-describedby={message ? `${id}-msg` : undefined}
+          onChange={handleChange} onBlur={handleBlur} onFocus={() => setReverted(null)} onKeyDown={handleKeyDown} />
         <span className="unit">{unit}</span>
       </span>
+      {message && <span id={`${id}-msg`} className="row-message" role="alert">{message}</span>}
     </div>
+  )
+}
+
+// A number shown in the chosen units but stored in SI
+export function QuantityRow({ kind, value, onChange, min, max, ...rest }) {
+  const [unit, f] = inputUnit(kind)
+  return (
+    <NumberRow key={unit} unit={unit} value={value === '' ? '' : value / f} onChange={(v) => onChange(v === '' ? '' : v * f)}
+      min={min === undefined ? undefined : min / f} max={max === undefined ? undefined : max / f} {...rest} />
   )
 }
 
@@ -128,13 +167,15 @@ export function SliderRow({ label, valueText, ...input }) {
   )
 }
 
-export function Popover({ button, label, className = '', align = 'right', children }) {
+export function Popover({ button, label, className = '', align = 'right', keepOpenIn, children }) {
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
 
   useEffect(() => {
     if (!open) return
-    const onDown = (e) => { if (!ref.current?.contains(e.target)) setOpen(false) }
+    const onDown = (e) => {
+      if (!ref.current?.contains(e.target) && !(keepOpenIn && e.target.closest(keepOpenIn))) setOpen(false)
+    }
     const onKey = (e) => {
       if (e.key !== 'Escape') return
       setOpen(false)
