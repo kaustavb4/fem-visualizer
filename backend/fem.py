@@ -344,8 +344,11 @@ def solve_fem_crack_step(
                 K[dr, dc] += ke[r, c]
     K = K.tocsr()
 
+    # Only live elements give a node stiffness: a node whose every element has
+    # failed must be constrained too, or the system is singular.
+    live = np.array([e for i, e in enumerate(elements) if i not in dead], dtype=int).reshape(-1, 4)
     constrained, F = _setup_bc_load(
-        problem_type, nodes, elements, n_dof, width, height, load, load_type
+        problem_type, nodes, live, n_dof, width, height, load, load_type
     )
     free = [i for i in range(n_dof) if i not in set(constrained)]
 
@@ -354,7 +357,16 @@ def solve_fem_crack_step(
         try:
             U[free] = spsolve(K[np.ix_(free, free)], F[free])
         except Exception:
-            pass  # singular (structure collapsed) — keep zero displacements
+            U[:] = np.nan
+
+    # A detached piece makes the system singular: NaN or absurdly large
+    # displacements. Losing every loaded node means nothing carries the load.
+    loaded_nodes = set((np.nonzero(F)[0] // 2).tolist())
+    lost_load    = bool(loaded_nodes) and loaded_nodes.isdisjoint(live.flatten().tolist())
+    collapsed    = lost_load or not np.all(np.isfinite(U)) \
+        or float(np.max(np.abs(U))) > 10 * max(width, height)
+    if collapsed:
+        U = np.zeros(n_dof)
 
     n_elem          = len(elements)
     elem_vm         = [0.0] * n_elem
@@ -409,6 +421,7 @@ def solve_fem_crack_step(
         'max_vm_node_idx':   max_vm_node_idx,
         'problem_type': problem_type,
         'load_type': load_type,
+        'collapsed': collapsed,
     }
     if problem_type == 'plate_hole':
         result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': min(width, height) * 0.22}

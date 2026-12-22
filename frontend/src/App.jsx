@@ -1,60 +1,56 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import MeshViewer from './components/MeshViewer'
 import Controls from './components/Controls'
 import ShapeCanvas from './components/ShapeCanvas'
 import ConvergenceModal from './components/ConvergenceModal'
 import WelcomeModal from './components/WelcomeModal'
+import ResultsBar from './components/ResultsBar'
+import { Icon, Popover, Segmented, SliderRow, ToggleRow } from './components/ui'
+import { PROBLEMS, matchMaterial, postJson, yieldPascals } from './problems'
 
-const API = 'http://localhost:8000'
 const SHAPE_SCALE = 120 // px per meter, used when converting drawn points to FEM coordinates
+const NO_LOADS    = [] // one shared empty list, so clearing twice doesn't trigger another solve
+const WELCOME_KEY = 'fem_visualizer_welcomed'
+const THEME_KEY   = 'fem_visualizer_theme'
 
-export const PROBLEMS = {
-  cantilever: {
-    label: 'Cantilever',
-    icon: '⊣',
-    desc: 'Fixed left · tip load',
-    defaults: { nx: 16, ny: 8, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000 },
-  },
-  simply_supported: {
-    label: 'Simply Supp.',
-    icon: '△',
-    desc: 'Pin–roller · center load',
-    defaults: { nx: 20, ny: 8, width: 3, height: 0.5, E: 200e9, nu: 0.3, load: -10000 },
-  },
-  fixed_fixed: {
-    label: 'Fixed–Fixed',
-    icon: '⊢⊣',
-    desc: 'Both ends clamped · center load',
-    defaults: { nx: 20, ny: 8, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000 },
-  },
-  plate_hole: {
-    label: 'Plate + Hole',
-    icon: '⊙',
-    desc: 'Square plate · circular hole · tension',
-    defaults: { nx: 30, ny: 30, width: 1, height: 1, E: 200e9, nu: 0.3, load: 100000 },
-  },
-  l_bracket: {
-    label: 'L-Bracket',
-    icon: '⌐',
-    desc: 'Fixed top leg · shear at free end',
-    defaults: { nx: 24, ny: 24, width: 1, height: 1, E: 200e9, nu: 0.3, load: -8000 },
-  },
-  t_beam: {
-    label: 'T-Beam',
-    icon: '⊤',
-    desc: 'Pin–roller web supports · flange load',
-    defaults: { nx: 28, ny: 18, width: 2, height: 1, E: 200e9, nu: 0.3, load: -20000 },
-  },
-  beam_hole: {
-    label: 'Beam + Hole',
-    icon: '⊕',
-    desc: 'Cantilever · central stress concentrator',
-    defaults: { nx: 24, ny: 12, width: 2, height: 0.5, E: 200e9, nu: 0.3, load: -10000 },
-  },
+// Exaggeration runs from 1 to 50,000, so its slider is logarithmic
+const MAX_SCALE = 50000
+const scaleToSlider = (v) => (Math.log(v) / Math.log(MAX_SCALE)) * 100
+const sliderToScale = (t) => Math.round(MAX_SCALE ** (t / 100))
+
+const geometryKey = (p, density) => [p.nx, p.ny, p.width, p.height, density].join('|')
+
+// Follows the system appearance until the user picks one
+function useTheme() {
+  const [choice, setChoice] = useState(() => localStorage.getItem(THEME_KEY))
+  const [system, setSystem] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+  useEffect(() => {
+    const query = matchMedia('(prefers-color-scheme: dark)')
+    const onChange = (e) => {
+      localStorage.removeItem(THEME_KEY)
+      setChoice(null)
+      setSystem(e.matches ? 'dark' : 'light')
+    }
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+  const theme = choice ?? system
+  useLayoutEffect(() => { document.documentElement.dataset.theme = theme }, [theme])
+  const toggle = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    localStorage.setItem(THEME_KEY, next)
+    setChoice(next)
+  }
+  return [theme, toggle]
 }
 
 export default function App() {
-  const [mode, setMode]                   = useState('preset') // 'preset' | 'draw'
+  const [theme, toggleTheme]              = useTheme()
+  const [showWelcome, setShowWelcome]     = useState(() => !localStorage.getItem(WELCOME_KEY))
+  const [notice, setNotice]               = useState(null)
+  const [scaleToYield, setScaleToYield]   = useState(false)
+  const [showPeaks, setShowPeaks]         = useState(true)
+  const [mode, setMode]                   = useState('preset') // 'preset' | 'draw' | 'crack'
   const [problemType, setProblemType]     = useState('cantilever')
   const [params, setParams]               = useState(PROBLEMS.cantilever.defaults)
   const [meshData, setMeshData]           = useState(null)
@@ -65,7 +61,7 @@ export default function App() {
   const [dispScale, setDispScale]         = useState(500)
   const [loadType, setLoadType]           = useState('point')
   const [showOriginal, setShowOriginal]   = useState(false)
-  const [yieldStrength, setYieldStrength] = useState('')
+  const [yieldStrength, setYieldStrength] = useState(matchMaterial(PROBLEMS.cantilever.defaults).yieldMPa)
   const [compareMode, setCompareMode]     = useState(false)
   const [compareNx, setCompareNx]         = useState(8)
   const [compareNy, setCompareNy]         = useState(4)
@@ -81,13 +77,15 @@ export default function App() {
   const [propSpeed, setPropSpeed]             = useState(400)
   const [propComputing, setPropComputing]     = useState(false)
   const [propPlaying, setPropPlaying]         = useState(false)
+  const [propOutcome, setPropOutcome]         = useState(null)
   const propAnimRef    = useRef(null)
+  const crackRunRef    = useRef(0) // bumped to abandon an in-flight run
   const propSpeedRef   = useRef(400)
 
   // Custom (click-to-place) loads — array of { node, fx, fy }. Shared between
   // preset and draw modes; cleared whenever the underlying mesh/geometry
   // changes since node indices are only valid for the mesh they were placed on.
-  const [customLoads, setCustomLoads]     = useState([])
+  const [customLoads, setCustomLoads]     = useState(NO_LOADS)
 
   const [showConvergence, setShowConvergence] = useState(false)
 
@@ -107,73 +105,53 @@ export default function App() {
   const [shapeHistory, setShapeHistory]   = useState([])
   const [shapeFuture, setShapeFuture]     = useState([])
 
+  const fileInputRef     = useRef(null)
+  const solveIdRef       = useRef(0)
+  const loadsKeyRef      = useRef(geometryKey(params, meshDensity))
   const mountedRef       = useRef(false)
   const skipAutoSolveRef = useRef(false)
   const meshViewerRef    = useRef(null)
 
-  const solve = useCallback(async (p, pt, lt = 'point') => {
+  const autoScale = (height, data) => {
+    if (data.max_displacement > 0) {
+      setDispScale(Math.max(1, Math.min(Math.round((height * 0.1) / data.max_displacement), MAX_SCALE)))
+    }
+  }
+
+  const loadsPayload = loadType === 'custom'
+    ? customLoads.map(({ node, fx, fy }) => ({ node, fx, fy }))
+    : undefined
+
+  const solve = async (p, pt, lt = 'point') => {
+    const id = ++solveIdRef.current
     setLoading(true)
     setError(null)
-    try {
-      setShowOriginal(false)
-
-      const loadsPayload = lt === 'custom'
-        ? customLoads.map(({ node, fx, fy }) => ({ node, fx, fy }))
-        : undefined
-
-      const fetchSolve = (body) =>
-        fetch(`${API}/solve`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }).then(async (res) => {
-          if (!res.ok) {
-            const err = await res.json()
-            throw new Error(err.detail || 'Server error')
-          }
-          return res.json()
-        })
-
-      if (compareMode) {
-        const [data1, data2] = await Promise.all([
-          fetchSolve({ ...p, problem_type: pt, load_type: lt, custom_loads: loadsPayload }),
-          fetchSolve({ ...p, nx: compareNx, ny: compareNy, problem_type: pt, load_type: lt, custom_loads: loadsPayload }),
-        ])
-        setMeshData(data1)
-        setMeshData2(data2)
-        if (data1.max_displacement > 0) {
-          const auto = Math.round((p.height * 0.1) / data1.max_displacement)
-          setDispScale(Math.max(1, Math.min(auto, 50000)))
-        }
-      } else {
-        const data = await fetchSolve({ ...p, problem_type: pt, load_type: lt, custom_loads: loadsPayload })
-        setMeshData(data)
-        setMeshData2(null)
-        if (data.max_displacement > 0) {
-          const auto = Math.round((p.height * 0.1) / data.max_displacement)
-          setDispScale(Math.max(1, Math.min(auto, 50000)))
-        }
-      }
-    } catch (e) {
-      setError(e.message.includes('fetch')
-        ? 'Cannot reach backend — is uvicorn running on :8000?'
-        : e.message)
-    } finally {
-      setLoading(false)
+    const body = {
+      ...p, problem_type: pt, load_type: lt,
+      custom_loads: lt === 'custom' ? loadsPayload : undefined,
     }
-  }, [compareMode, compareNx, compareNy, customLoads])
+    try {
+      const [data, data2] = await Promise.all([
+        postJson('/solve', body),
+        compareMode ? postJson('/solve', { ...body, nx: compareNx, ny: compareNy }) : null,
+      ])
+      if (id !== solveIdRef.current) return // a newer edit is already being solved
+      setMeshData(data)
+      setMeshData2(data2)
+      autoScale(p.height, data)
+    } catch (e) {
+      if (id === solveIdRef.current) setError(e.message)
+    } finally {
+      if (id === solveIdRef.current) setLoading(false)
+    }
+  }
 
-  // Auto re-solve (debounced) whenever the active params/load type/compare
-  // settings change in preset mode, so tweaking material/load/mesh fields
-  // is reflected without having to remember to click Solve. The very first
-  // mount solves immediately; explicit actions that already solve directly
-  // (switchProblem) set skipAutoSolveRef to avoid a redundant duplicate fetch.
-  // Custom-load mode is excluded: it should only solve when the user
-  // explicitly clicks Solve (placing/editing loads is a pure client-side
-  // preview), and auto-resolving here would also flip `loading` true/false
-  // while the load-edit popup is open, unmounting it mid-edit.
+  // Re-solve shortly after any edit, so results always match the inputs. The
+  // first mount solves at once; switchProblem solves directly and sets
+  // skipAutoSolveRef to avoid a duplicate request. With custom loads selected
+  // but none placed there is nothing to solve yet.
   useEffect(() => {
-    if (mode !== 'preset' || loadType === 'custom') return
+    if (mode === 'draw' || (loadType === 'custom' && customLoads.length === 0)) return
     if (!mountedRef.current) {
       mountedRef.current = true
       solve(params, problemType, loadType)
@@ -183,16 +161,19 @@ export default function App() {
       skipAutoSolveRef.current = false
       return
     }
-    const t = setTimeout(() => solve(params, problemType, loadType), 500)
+    const t = setTimeout(() => solve(params, problemType, loadType), 350)
     return () => clearTimeout(t)
-  }, [mode, params, loadType, compareMode, compareNx, compareNy])
+  }, [mode, params, problemType, loadType, customLoads, compareMode, compareNx, compareNy])
 
   const switchProblem = (pt) => {
+    if (pt === problemType) return
     skipAutoSolveRef.current = true
+    clearCrack()
     setProblemType(pt)
     setLoadType('point')
-    setCustomLoads([])
-    const p = PROBLEMS[pt].defaults
+    setCustomLoads(NO_LOADS)
+    // Switching models keeps the chosen material
+    const p = { ...PROBLEMS[pt].defaults, E: params.E, nu: params.nu }
     setParams(p)
     solve(p, pt, 'point')
   }
@@ -208,9 +189,24 @@ export default function App() {
   // Custom load node indices are only valid for the mesh they were placed
   // on, so any change to the preset's resolution/geometry (or the draw-mode
   // mesh density, which re-triangulates) invalidates them.
+  // Comparing keys, rather than clearing on every run, lets a loaded project
+  // set its geometry and loads together. A crack is tied to its mesh too.
+  const geomKey = geometryKey(params, meshDensity)
   useEffect(() => {
-    setCustomLoads([])
-  }, [params.nx, params.ny, params.width, params.height, meshDensity])
+    if (loadsKeyRef.current === geomKey) return
+    loadsKeyRef.current = geomKey
+    setCustomLoads(NO_LOADS)
+    clearCrack()
+  }, [geomKey])
+
+  const changeLoadType = (lt) => {
+    if (lt === 'custom') {
+      setCompareMode(false)
+    } else {
+      setCustomLoads(NO_LOADS)
+    }
+    setLoadType(lt)
+  }
 
   const resetShape = () => {
     setShapePoints([])
@@ -218,7 +214,7 @@ export default function App() {
     setCustomMeshData(null)
     setCustomError(null)
     setCanvasHeightPx(null)
-    setCustomLoads([])
+    setCustomLoads(NO_LOADS)
     setShapeHistory([])
     setShapeFuture([])
   }
@@ -267,39 +263,25 @@ export default function App() {
       H = canvasRef.current.clientHeight
       setCanvasHeightPx(H)
     }
+    const id = ++solveIdRef.current
     setCustomLoading(true)
     setCustomError(null)
     try {
       const femPoints = shapePoints.map(([x, y]) => [x / SHAPE_SCALE, (H - y) / SHAPE_SCALE])
-      const res = await fetch(`${API}/solve_custom`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          points: femPoints,
-          E: params.E,
-          nu: params.nu,
-          load: params.load,
-          mesh_density: meshDensity,
-          custom_loads: loadType === 'custom'
-            ? customLoads.map(({ node, fx, fy }) => ({ node, fx, fy }))
-            : undefined,
-        }),
+      const data = await postJson('/solve_custom', {
+        points: femPoints,
+        E: params.E,
+        nu: params.nu,
+        load: params.load,
+        mesh_density: meshDensity,
+        custom_loads: loadsPayload,
       })
-      if (!res.ok) {
-        const err = await res.json()
-        throw new Error(err.detail || 'Server error')
-      }
-      const data = await res.json()
+      if (id !== solveIdRef.current) return
       setCustomMeshData(data)
-      if (data.max_displacement > 0) {
-        const span = Math.max(...femPoints.map((p) => p[1])) - Math.min(...femPoints.map((p) => p[1]))
-        const auto = Math.round((span * 0.1) / data.max_displacement)
-        setDispScale(Math.max(1, Math.min(auto, 50000)))
-      }
+      const ys = femPoints.map((p) => p[1])
+      autoScale(Math.max(...ys) - Math.min(...ys), data)
     } catch (e) {
-      setCustomError(e.message.includes('fetch')
-        ? 'Cannot reach backend — is uvicorn running on :8000?'
-        : e.message)
+      if (id === solveIdRef.current) setCustomError(e.message)
     } finally {
       setCustomLoading(false)
     }
@@ -310,15 +292,17 @@ export default function App() {
   // the preset-mode behavior above. Shape editing itself never triggers
   // this since customMeshData stays null until the first explicit solve.
   useEffect(() => {
-    if (mode !== 'draw' || !customMeshData) return
-    const t = setTimeout(() => solveCustomShape(), 500)
+    if (mode !== 'draw' || !customMeshData || (loadType === 'custom' && customLoads.length === 0)) return
+    const t = setTimeout(() => solveCustomShape(), 350)
     return () => clearTimeout(t)
-  }, [mode, params.E, params.nu, params.load, meshDensity])
+  }, [mode, params.E, params.nu, params.load, meshDensity, loadType, customLoads])
 
   useEffect(() => { propSpeedRef.current = propSpeed }, [propSpeed])
 
   const clearCrack = () => {
     if (propAnimRef.current) clearTimeout(propAnimRef.current)
+    crackRunRef.current++
+    setPropOutcome(null)
     setCrackElemIdx(null)
     setCrackMeshData(null)
     setCrackFailedElems(new Set())
@@ -329,35 +313,43 @@ export default function App() {
   }
 
   const switchMode = (m) => {
+    if (m === mode) return
     setMode(m)
     setError(null)
-    setCustomLoads([])
-    if (m !== 'crack') clearCrack()
+    setCustomError(null)
+    setCustomLoads(NO_LOADS)
+    if (loadType === 'custom' || m === 'draw') setLoadType('point')
+    if (m !== 'preset') setCompareMode(false)
+    if (m === 'crack') setViewMode('stress')
+    clearCrack()
   }
 
-  const handleCrackPlace = useCallback(async (elemIdx, centX, centY) => {
-    if (propAnimRef.current) clearTimeout(propAnimRef.current)
+  const crackBody = (excluded, factor) => ({
+    ...params,
+    problem_type: problemType,
+    load_type: loadType,
+    load_factor: factor,
+    excluded_elements: [...excluded],
+  })
+
+  const handleCrackPlace = async (elemIdx) => {
+    clearCrack()
+    const run = crackRunRef.current
     setCrackElemIdx(elemIdx)
     setCrackFailedElems(new Set([elemIdx]))
-    setPropSteps([])
-    setPropStepIdx(-1)
-    setPropPlaying(false)
-    setCrackMeshData(null)
     try {
-      const res = await fetch(`${API}/solve_crack_step`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...params,
-          problem_type: problemType,
-          load_type: loadType === 'custom' ? 'point' : loadType,
-          load_factor: 1.0,
-          excluded_elements: [elemIdx],
-        }),
-      })
-      if (res.ok) setCrackMeshData(await res.json())
-    } catch { /* fall back to original meshData */ }
-  }, [params, problemType, loadType])
+      const data = await postJson('/solve_crack_step', crackBody([elemIdx], 1))
+      if (run === crackRunRef.current && !data.collapsed) setCrackMeshData(data)
+    } catch (e) {
+      if (run === crackRunRef.current) setError(e.message)
+    }
+  }
+
+  // Changing load or material makes a finished test out of date: keep the
+  // notch, drop the old result. (Geometry changes clear the notch itself.)
+  useEffect(() => {
+    if (mode === 'crack' && crackElemIdx !== null) handleCrackPlace(crackElemIdx)
+  }, [params.E, params.nu, params.load, loadType, yieldStrength])
 
   const startPropAnimation = (steps) => {
     setPropPlaying(true)
@@ -374,6 +366,14 @@ export default function App() {
     propAnimRef.current = setTimeout(tick, propSpeedRef.current)
   }
 
+  const seekStep = (idx) => {
+    stopPropagation()
+    const step = propSteps[idx]
+    setCrackMeshData(step.meshData)
+    setCrackFailedElems(step.failedElems)
+    setPropStepIdx(idx)
+  }
+
   const stopPropagation = () => {
     if (propAnimRef.current) clearTimeout(propAnimRef.current)
     setPropPlaying(false)
@@ -386,47 +386,54 @@ export default function App() {
   }
 
   const runPropagation = async () => {
-    if (!meshData || crackElemIdx === null || !yieldStrength) return
+    const yPa = yieldPascals(yieldStrength)
+    if (!meshData || crackElemIdx === null || !yPa) return
     if (propAnimRef.current) clearTimeout(propAnimRef.current)
+    const run = ++crackRunRef.current
     setPropComputing(true)
+    setPropOutcome(null)
     setPropSteps([])
     setPropStepIdx(-1)
-    setCrackFailedElems(new Set([crackElemIdx]))
     setPropPlaying(false)
+    setError(null)
 
     const N   = 20
-    const yPa = parseFloat(yieldStrength) * 1e6
+    const pct = (s) => `${Math.round((s / N) * 100)}%`
     let collected = []
     let failed    = new Set([crackElemIdx])
+    let firstCrack = null
+    let brokeAt    = null
 
-    for (let s = 0; s <= N; s++) {
-      try {
-        const res = await fetch(`${API}/solve_crack_step`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...params,
-            problem_type: problemType,
-            load_type: loadType === 'custom' ? 'point' : loadType,
-            load_factor: s / N,
-            excluded_elements: Array.from(failed),
-          }),
-        })
-        if (!res.ok) break
-        const data = await res.json()
-        const nf = new Set(failed)
-        data.von_mises.forEach((vm, i) => { if (!nf.has(i) && vm > yPa) nf.add(i) })
-        collected = [...collected, { loadFactor: s / N, meshData: data, failedElems: new Set(nf) }]
+    try {
+      for (let s = 0; s <= N; s++) {
+        const data = await postJson('/solve_crack_step', crackBody(failed, s / N))
+        if (run !== crackRunRef.current) return
+        if (data.collapsed) { brokeAt = s; break }
+        const next = new Set(failed)
+        data.von_mises.forEach((vm, i) => { if (vm > yPa) next.add(i) })
+        if (firstCrack === null && next.size > failed.size) firstCrack = s
+        failed = next
+        collected = [...collected, { loadFactor: s / N, meshData: data, failedElems: failed }]
         setPropSteps(collected)
-        failed = nf
-      } catch { break }
+      }
+    } catch (e) {
+      if (run !== crackRunRef.current) return
+      setError(e.message)
+      setPropSteps([])
+      setPropComputing(false)
+      return
     }
 
     setPropComputing(false)
+    setPropOutcome(
+      brokeAt !== null ? `The part broke apart at ${pct(brokeAt)} of the load.`
+        : firstCrack !== null ? `The crack started growing at ${pct(firstCrack)} of the load, but the part held together.`
+          : 'The crack did not grow. The part held the full load.',
+    )
     if (collected.length > 0) startPropAnimation(collected)
   }
 
-  const displayMeshData = mode === 'draw' ? customMeshData : meshData
+  const displayMeshData = mode === 'draw' ? customMeshData : mode === 'crack' ? (crackMeshData || meshData) : meshData
 
   // ── Save / Load project ──────────────────────────────────────────
   const handleSaveProject = () => {
@@ -440,6 +447,7 @@ export default function App() {
       canvasHeightPx,
       meshDensity,
       loadType,
+      customLoads,
       yieldStrength,
       snapToGrid,
     }
@@ -458,24 +466,30 @@ export default function App() {
     reader.onload = (ev) => {
       try {
         const p = JSON.parse(ev.target.result)
-        if (p.version !== 1) return
+        if (p.version !== 1) throw new Error('unsupported')
+        const nextParams = p.params ?? params
+        const nextLoads  = p.customLoads?.length ? p.customLoads : NO_LOADS
+        loadsKeyRef.current = geometryKey(nextParams, p.meshDensity ?? meshDensity)
+        clearCrack()
+        setCompareMode(false)
+        setNotice(null)
         if (p.mode)                               setMode(p.mode)
         if (p.problemType)                        setProblemType(p.problemType)
-        if (p.params)                             setParams(p.params)
+        setParams(nextParams)
         if (Array.isArray(p.shapePoints))         setShapePoints(p.shapePoints)
         if (typeof p.shapeClosed === 'boolean')   setShapeClosed(p.shapeClosed)
         if (p.canvasHeightPx != null)             setCanvasHeightPx(p.canvasHeightPx)
         if (p.meshDensity != null)                setMeshDensity(p.meshDensity)
-        if (p.loadType)                           setLoadType(p.loadType)
+        setLoadType(p.loadType === 'custom' && nextLoads.length === 0 ? 'point' : p.loadType ?? 'point')
         if (p.yieldStrength !== undefined)        setYieldStrength(p.yieldStrength)
         if (typeof p.snapToGrid === 'boolean')    setSnapToGrid(p.snapToGrid)
         setCustomMeshData(null)
         setCustomError(null)
-        setCustomLoads([])
+        setCustomLoads(nextLoads)
         setShapeHistory([])
         setShapeFuture([])
       } catch {
-        // silently ignore malformed files
+        setNotice('That file isn’t a FEM Visualizer project.')
       }
     }
     reader.readAsText(file)
@@ -489,340 +503,226 @@ export default function App() {
     ? shapePoints.map(([x, y]) => [x / SHAPE_SCALE, (canvasHeightPx - y) / SHAPE_SCALE])
     : null
 
+  // During playback the load label shows the force at that step
+  const stepFactor = propSteps[propStepIdx]?.loadFactor ?? 1
+  const crackParams = useMemo(() => ({ ...params, load: params.load * stepFactor }), [params, stepFactor])
+
+  const isDraw     = mode === 'draw'
+  const drawing    = isDraw && !customMeshData
+  const busy       = isDraw ? customLoading : loading
+  const problem    = isDraw ? customError : error
+  const retry      = isDraw ? solveCustomShape : () => solve(params, problemType, loadType)
+  const comparing  = compareMode && mode === 'preset'
+
+  const viewerProps = {
+    viewMode, dispScale, params, yieldStrength, theme, showPeaks, showVectors, vectorDensity,
+    showOriginal, scaleToYield: mode === 'crack' ? propSteps.length > 0 : scaleToYield,
+  }
+
+  const closeWelcome = () => {
+    localStorage.setItem(WELCOME_KEY, '1')
+    setShowWelcome(false)
+  }
+
+  const exportFile = async (kind) => {
+    try {
+      await meshViewerRef.current[kind]()
+    } catch (e) {
+      setNotice(e.message)
+    }
+  }
+
   return (
     <div className="app">
-      <header className="app-header">
-        <div className="header-brand">
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-            <polygon points="10,2 18,7 18,13 10,18 2,13 2,7" stroke="currentColor" strokeWidth="1.5" fill="none"/>
-            <circle cx="10" cy="10" r="2.5" fill="currentColor"/>
-          </svg>
-          <h1>FEM Visualizer</h1>
+      <header className="toolbar">
+        <h1><Icon name="cube" size={20} /><span>FEM Visualizer</span></h1>
+
+        <Segmented label="Workspace" className="mode-switch" value={mode} onChange={switchMode}
+          options={[
+            { id: 'preset', label: 'Models' },
+            { id: 'draw', label: 'Draw' },
+            { id: 'crack', label: 'Fracture' },
+          ]} />
+
+        <div className="toolbar-actions">
+          <button className="btn btn-icon" onClick={() => fileInputRef.current?.click()} aria-label="Open project" title="Open project">
+            <Icon name="open" />
+          </button>
+          <button className="btn btn-icon" onClick={handleSaveProject} aria-label="Save project" title="Save project">
+            <Icon name="save" />
+          </button>
+          <button className="btn btn-icon" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Use light appearance' : 'Use dark appearance'}
+            title={theme === 'dark' ? 'Use light appearance' : 'Use dark appearance'}>
+            <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+          </button>
+          <button className="btn btn-icon" onClick={() => setShowWelcome(true)} aria-label="Help" title="Help">
+            <Icon name="help" />
+          </button>
+          <Popover label="Export" className="btn" button={<><Icon name="share" size={16} /><span className="btn-text">Export</span></>}>
+            {(close) => (
+              <div className="menu">
+                <button disabled={!displayMeshData} onClick={() => { close(); exportFile('exportPng') }}>Image (PNG)</button>
+                <button disabled={!displayMeshData} onClick={() => { close(); exportFile('exportReport') }}>Report (PDF)</button>
+              </div>
+            )}
+          </Popover>
+          <input ref={fileInputRef} type="file" accept=".json" hidden onChange={handleLoadProject} />
         </div>
-
-        <div className="mode-toggle">
-          <button
-            className={`mode-btn${mode === 'preset' ? ' active' : ''}`}
-            onClick={() => switchMode('preset')}
-          >
-            Preset Beam
-          </button>
-          <button
-            className={`mode-btn${mode === 'draw' ? ' active' : ''}`}
-            onClick={() => switchMode('draw')}
-          >
-            Draw Shape
-          </button>
-          <button
-            className={`mode-btn mode-btn-crack${mode === 'crack' ? ' active' : ''}`}
-            onClick={() => switchMode('crack')}
-            title="Place a crack notch and simulate progressive fracture"
-          >
-            Crack
-          </button>
-        </div>
-
-        {mode === 'preset' && (
-          <nav className="problem-tabs">
-            {Object.entries(PROBLEMS).map(([id, p]) => (
-              <button
-                key={id}
-                className={`problem-tab${problemType === id ? ' active' : ''}`}
-                onClick={() => switchProblem(id)}
-              >
-                <span className="tab-icon">{p.icon}</span>
-                {p.label}
-              </button>
-            ))}
-          </nav>
-        )}
-
-        {mode !== 'crack' && (
-          <button
-            className="solve-btn-header"
-            onClick={mode === 'preset' ? () => solve(params, problemType, loadType) : solveCustomShape}
-            disabled={mode === 'preset' ? loading : (customLoading || !shapeClosed)}
-            title={mode === 'draw' && !shapeClosed ? 'Close the shape first' : undefined}
-          >
-            {(mode === 'preset' ? loading : customLoading) ? <span className="spinner" /> : '▶'}
-            {(mode === 'preset' ? loading : customLoading) ? 'Solving…' : 'Solve'}
-          </button>
-        )}
       </header>
 
-      <div className="app-body">
-        <main className={`viewer-pane${compareMode && mode === 'preset' ? ' compare' : ''}`}>
-          {mode === 'preset' && (
-            <>
-              {error && (
-                <div className="status-msg error">
-                  <span>⚠</span>
-                  <span>{error}</span>
-                </div>
-              )}
-              {loading && (
-                <div className="status-msg loading">
-                  <span className="big-spinner" />
-                  <span>Assembling &amp; solving…</span>
-                </div>
-              )}
-              {meshData && !loading && !compareMode && (
-                <MeshViewer
-                  ref={meshViewerRef}
-                  meshData={meshData}
-                  viewMode={viewMode}
-                  dispScale={dispScale}
-                  params={params}
-                  showOriginal={showOriginal}
-                  yieldStrength={yieldStrength}
-                  loadType={loadType}
-                  customLoads={customLoads}
-                  setCustomLoads={setCustomLoads}
-                  showVectors={showVectors}
-                  vectorDensity={vectorDensity}
-                />
-              )}
-              {meshData && !loading && compareMode && (
-                <>
-                  <div className="compare-panel">
-                    <span className="compare-label">Fine — {params.nx}×{params.ny}</span>
-                    <MeshViewer
-                      ref={meshViewerRef}
-                      key="fine"
-                      meshData={meshData}
-                      viewMode={viewMode}
-                      dispScale={dispScale}
-                      params={params}
-                      showOriginal={showOriginal}
-                      yieldStrength={yieldStrength}
-                      compact
-                    />
-                  </div>
-                  <div className="compare-panel">
-                    <span className="compare-label">Coarse — {compareNx}×{compareNy}</span>
-                    {meshData2 ? (
-                      <MeshViewer
-                        key="coarse"
-                        meshData={meshData2}
-                        viewMode={viewMode}
-                        dispScale={dispScale}
-                        params={params}
-                        showOriginal={showOriginal}
-                        yieldStrength={yieldStrength}
-                        compact
-                      />
-                    ) : (
-                      <div className="status-msg">
-                        <span>Click Solve to compare</span>
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-            </>
-          )}
-
-          {mode === 'crack' && (
-            <div className="crack-pane">
-              {!meshData ? (
-                <div className="status-msg">
-                  <span>Solve a preset beam first, then enter Crack mode</span>
-                </div>
-              ) : (
-                <>
-                  {propComputing && (
-                    <div className="crack-computing">
-                      <span className="big-spinner" style={{ width: 16, height: 16 }} />
-                      Computing step {propSteps.length} / 21…
-                    </div>
+      <div className="workspace">
+        <main className="stage">
+          {!drawing && (
+            <div className="viewbar">
+              <Segmented label="View" value={viewMode}
+                onChange={(m) => { setViewMode(m); if (m !== 'deformed') setShowOriginal(false) }}
+                options={[
+                  { id: 'stress', label: 'Stress', title: 'Where the material is working hardest' },
+                  { id: 'deformed', label: 'Shape', title: 'How the part bends, next to its original outline' },
+                  { id: 'safety', label: 'Safety', title: 'How far each area is from yielding' },
+                  { id: 'undeformed', label: 'Mesh', title: 'The elements used in the calculation' },
+                ]} />
+              {busy && <span className="busy" role="status"><span className="spinner" />Updating</span>}
+              <div className="viewbar-actions">
+                {viewMode === 'stress' && mode !== 'crack' && !comparing && (
+                  <button className="btn btn-icon" onClick={() => meshViewerRef.current?.replay()} aria-label="Replay animation" title="Replay animation">
+                    <Icon name="replay" />
+                  </button>
+                )}
+                <button className="btn btn-icon" onClick={() => meshViewerRef.current?.resetView()} aria-label="Zoom to fit" title="Zoom to fit">
+                  <Icon name="fit" />
+                </button>
+                <Popover label="Display options" className="btn btn-icon" button={<Icon name="options" />}>
+                  <SliderRow label="Exaggerate movement" valueText={`×${dispScale.toLocaleString('en-US')}`}
+                    min={0} max={100} step={0.5} value={scaleToSlider(dispScale)}
+                    onChange={(e) => setDispScale(sliderToScale(parseFloat(e.target.value)))} />
+                  <ToggleRow label="Peak labels" checked={showPeaks} onChange={setShowPeaks} />
+                  {mode !== 'crack' && (
+                    <>
+                      <ToggleRow label="Color up to yield strength" checked={scaleToYield} onChange={setScaleToYield}
+                        disabled={!yieldPascals(yieldStrength)} title="Keeps colors comparable when you change the load" />
+                      <ToggleRow label="Stress direction arrows" checked={showVectors} onChange={setShowVectors} />
+                      {showVectors && (
+                        <SliderRow label="Arrow spacing" valueText={vectorDensity === 1 ? 'Every element' : `1 in ${vectorDensity}`}
+                          min={1} max={5} value={vectorDensity} onChange={(e) => setVectorDensity(parseInt(e.target.value, 10))} />
+                      )}
+                      <ToggleRow label="Show original shape only" checked={showOriginal} onChange={setShowOriginal}
+                        disabled={viewMode !== 'deformed'} title="Available in the Shape view" />
+                    </>
                   )}
-                  <MeshViewer
-                    ref={meshViewerRef}
-                    meshData={crackMeshData || meshData}
-                    viewMode={viewMode}
-                    dispScale={dispScale}
-                    params={params}
-                    showOriginal={false}
-                    yieldStrength={yieldStrength}
-                    loadType={loadType}
-                    showVectors={false}
-                    crackPlacementActive={!propComputing && !propPlaying}
-                    crackElemIdx={crackElemIdx}
-                    crackFailedElems={crackFailedElems}
-                    onCrackPlace={handleCrackPlace}
-                  />
-                </>
-              )}
+                </Popover>
+              </div>
             </div>
           )}
 
-          {mode === 'draw' && (
-            <div className="draw-pane">
-              {!customMeshData ? (
-                <>
-                  <div className="shape-canvas-wrap" ref={canvasRef}>
-                    <ShapeCanvas
-                      points={shapePoints}
-                      closed={shapeClosed}
-                      onAddPoint={addShapePoint}
-                      onClose={closeShape}
-                      containerRef={canvasRef}
-                      snapEnabled={snapToGrid}
-                      onUndo={undoShapePoint}
-                      onRedo={redoShapePoint}
-                      canUndo={shapeHistory.length > 0}
-                      canRedo={shapeFuture.length > 0}
-                    />
-                  </div>
-                  <div className="draw-toolbar">
-                    <span className="draw-hint">
-                      {shapePoints.length === 0
-                        ? 'Click to start drawing a shape outline · scroll to zoom · drag to pan'
-                        : shapeClosed
-                          ? `${shapePoints.length} points · shape closed`
-                          : `${shapePoints.length} point${shapePoints.length === 1 ? '' : 's'} · click near the first point or double-click to close · scroll to zoom · drag to pan`}
-                    </span>
-                    <div className="draw-actions">
-                      {shapePoints.length > 0 && (
-                        <button className="draw-btn draw-btn-reset" onClick={resetShape}>Reset</button>
-                      )}
-                      {shapeClosed && (
-                        <button className="draw-btn draw-btn-solve" onClick={solveCustomShape} disabled={customLoading}>
-                          {customLoading ? <span className="spinner" /> : '▶'}
-                          {customLoading ? 'Meshing…' : 'Mesh & Solve'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <MeshViewer
-                  ref={meshViewerRef}
-                  meshData={customMeshData}
-                  viewMode={viewMode}
-                  dispScale={dispScale}
-                  params={params}
-                  showOriginal={showOriginal}
-                  yieldStrength={yieldStrength}
-                  loadType={loadType}
-                  customLoads={customLoads}
-                  setCustomLoads={setCustomLoads}
-                  showVectors={showVectors}
-                  vectorDensity={vectorDensity}
+          {(problem || notice) && (
+            <div className="banner" role="alert">
+              <Icon name="warn" />
+              <span>{problem || notice}</span>
+              {problem
+                ? <button className="btn" onClick={retry}>Try again</button>
+                : <button className="btn" onClick={() => setNotice(null)}>OK</button>}
+            </div>
+          )}
+
+          <div className={`canvas${comparing ? ' canvas-compare' : ''}`}>
+            {drawing && (
+              <div className="shape-canvas-wrap" ref={canvasRef}>
+                <ShapeCanvas
+                  points={shapePoints}
+                  closed={shapeClosed}
+                  onAddPoint={addShapePoint}
+                  onClose={closeShape}
+                  containerRef={canvasRef}
+                  snapEnabled={snapToGrid}
+                  pxPerMeter={SHAPE_SCALE}
+                  onUndo={undoShapePoint}
+                  onRedo={redoShapePoint}
+                  canUndo={shapeHistory.length > 0}
+                  canRedo={shapeFuture.length > 0}
                 />
-              )}
+                {shapePoints.length > 0 && (
+                  <div className="draw-bar">
+                    <span role="status">
+                      {shapeClosed ? 'Your shape is ready.'
+                        : shapePoints.length < 3 ? 'Keep clicking to add corners.'
+                          : 'Click the first corner to finish.'}
+                    </span>
+                    <button className="btn btn-primary" disabled={customLoading || shapePoints.length < 3}
+                      onClick={shapeClosed ? solveCustomShape : closeShape}>
+                      {!shapeClosed ? 'Close shape' : customLoading ? 'Analyzing…' : 'Analyze'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
-              {customError && (
-                <div className="status-msg error">
-                  <span>⚠</span>
-                  <span>{customError}</span>
-                </div>
-              )}
-              {customLoading && (
-                <div className="status-msg loading">
-                  <span className="big-spinner" />
-                  <span>Triangulating &amp; solving…</span>
-                </div>
-              )}
-            </div>
-          )}
+            {!drawing && !displayMeshData && !problem && (
+              <div className="state"><span className="spinner" /><p>Solving…</p></div>
+            )}
 
-          {/* Consolidated right-side viewer overlay toolbar */}
-          {(meshData || customMeshData) && (
-            <div className="viewer-right-toolbar">
-              <button
-                className="viewer-action-btn"
-                onClick={() => meshViewerRef.current?.resetView()}
-                title="Reset zoom and pan to fit"
-              >
-                ⤢ Reset View
-              </button>
-              {mode === 'crack' && crackElemIdx !== null && !propComputing && !propPlaying && (
-                <button
-                  className="viewer-action-btn viewer-action-btn-danger"
-                  onClick={clearCrack}
-                  title="Remove the placed crack"
-                >
-                  ↺ Remove Crack
-                </button>
-              )}
-              {mode === 'draw' && customMeshData && (
-                <button
-                  className="viewer-action-btn viewer-action-btn-danger"
-                  onClick={resetShape}
-                  title="Clear the drawn shape and start over"
-                >
-                  ↺ Reset Shape
-                </button>
-              )}
-            </div>
-          )}
+            {mode === 'preset' && meshData && (
+              <div className="canvas-pane">
+                {comparing && <span className="pane-label">Your mesh</span>}
+                <MeshViewer ref={meshViewerRef} meshData={meshData} {...viewerProps} compact={comparing}
+                  loadType={loadType} customLoads={customLoads} setCustomLoads={setCustomLoads} />
+              </div>
+            )}
+            {comparing && meshData2 && (
+              <div className="canvas-pane">
+                <span className="pane-label">Second mesh</span>
+                <MeshViewer meshData={meshData2} {...viewerProps} compact />
+              </div>
+            )}
+
+            {mode === 'crack' && meshData && (
+              <div className="canvas-pane">
+                <MeshViewer ref={meshViewerRef} meshData={displayMeshData} {...viewerProps} params={crackParams}
+                  showVectors={false} showOriginal={false} loadType={loadType} crackMode
+                  crackPlacementActive={!propComputing && !propPlaying}
+                  crackElemIdx={crackElemIdx} crackFailedElems={crackFailedElems} onCrackPlace={handleCrackPlace} />
+              </div>
+            )}
+
+            {isDraw && customMeshData && (
+              <div className="canvas-pane">
+                <MeshViewer ref={meshViewerRef} meshData={customMeshData} {...viewerProps}
+                  loadType={loadType} customLoads={customLoads} setCustomLoads={setCustomLoads} />
+              </div>
+            )}
+          </div>
+
+          {!drawing && displayMeshData && <ResultsBar meshData={displayMeshData} yieldStrength={yieldStrength} />}
         </main>
 
         <Controls
           mode={mode}
-          params={params}
-          setParams={setParams}
-          viewMode={viewMode}
-          setViewMode={(m) => { setViewMode(m); if (m !== 'deformed') setShowOriginal(false) }}
-          dispScale={dispScale}
-          setDispScale={setDispScale}
-          loadType={loadType}
-          setLoadType={setLoadType}
-          showOriginal={showOriginal}
-          setShowOriginal={setShowOriginal}
-          meshData={mode === 'crack' ? (crackMeshData || meshData) : displayMeshData}
-          problemType={problemType}
-          yieldStrength={yieldStrength}
-          setYieldStrength={setYieldStrength}
-          compareMode={compareMode}
-          toggleCompareMode={toggleCompareMode}
-          compareNx={compareNx}
-          setCompareNx={setCompareNx}
-          compareNy={compareNy}
-          setCompareNy={setCompareNy}
-          meshDensity={meshDensity}
-          setMeshDensity={setMeshDensity}
-          snapToGrid={snapToGrid}
-          setSnapToGrid={setSnapToGrid}
-          customLoads={customLoads}
-          setCustomLoads={setCustomLoads}
+          problemType={problemType} onSelectProblem={switchProblem} onDraw={() => switchMode('draw')}
+          params={params} setParams={setParams}
+          loadType={loadType} onLoadType={changeLoadType}
+          customLoads={customLoads} onClearLoads={() => changeLoadType('point')}
+          yieldStrength={yieldStrength} setYieldStrength={setYieldStrength}
+          meshData={displayMeshData} customMeshData={customMeshData}
+          compareMode={compareMode} toggleCompareMode={toggleCompareMode}
+          compareNx={compareNx} setCompareNx={setCompareNx}
+          compareNy={compareNy} setCompareNy={setCompareNy}
+          meshDensity={meshDensity} setMeshDensity={setMeshDensity}
+          snapToGrid={snapToGrid} setSnapToGrid={setSnapToGrid}
+          shapePoints={shapePoints} onEditShape={() => setCustomMeshData(null)} onResetShape={resetShape}
           onOpenConvergence={() => setShowConvergence(true)}
-          onSaveProject={handleSaveProject}
-          onLoadProject={handleLoadProject}
-          showVectors={showVectors}
-          setShowVectors={setShowVectors}
-          vectorDensity={vectorDensity}
-          setVectorDensity={setVectorDensity}
-          crackElemIdx={crackElemIdx}
-          propStepIdx={propStepIdx}
-          propSteps={propSteps}
-          propComputing={propComputing}
-          propSpeed={propSpeed}
-          setPropSpeed={setPropSpeed}
-          propPlaying={propPlaying}
-          onRunPropagation={runPropagation}
-          onStopPropagation={stopPropagation}
-          onReplayCrack={replayCrack}
-          onExportPng={() => meshViewerRef.current?.exportPng()}
-          onExportReport={() => meshViewerRef.current?.exportReport()}
+          crackElemIdx={crackElemIdx} onClearCrack={clearCrack}
+          propSteps={propSteps} propStepIdx={propStepIdx}
+          propComputing={propComputing} propPlaying={propPlaying} propOutcome={propOutcome}
+          propSpeed={propSpeed} setPropSpeed={setPropSpeed} onSeekStep={seekStep}
+          onRunPropagation={runPropagation} onStopPropagation={stopPropagation} onReplayCrack={replayCrack}
         />
       </div>
 
       {showConvergence && (
-        <ConvergenceModal
-          mode={mode}
-          problemType={problemType}
-          params={params}
-          loadType={loadType}
-          customLoads={customLoads}
-          femPoints={femPointsForConvergence}
-          meshDensity={meshDensity}
-          onClose={() => setShowConvergence(false)}
-        />
+        <ConvergenceModal mode={mode} problemType={problemType} params={params} loadType={loadType}
+          femPoints={femPointsForConvergence} meshDensity={meshDensity} onClose={() => setShowConvergence(false)} />
       )}
-
-      <WelcomeModal />
+      {showWelcome && <WelcomeModal onClose={closeWelcome} />}
     </div>
   )
 }

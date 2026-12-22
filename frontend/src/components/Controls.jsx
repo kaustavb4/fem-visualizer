@@ -1,472 +1,281 @@
-import { useRef } from 'react'
-import { PROBLEMS } from '../App'
+import { useState } from 'react'
+import { PROBLEMS, MATERIALS, RECT_BEAMS, matchMaterial, yieldPascals, fmtFactor } from '../problems'
+import { Group, Icon, NumberRow, Row, Segmented, SliderRow, ToggleRow } from './ui'
 
-const MATERIAL_PRESETS = [
-  { label: 'Steel',    E: 200e9, nu: 0.30 },
-  { label: 'Aluminum', E: 70e9,  nu: 0.33 },
-  { label: 'Concrete', E: 30e9,  nu: 0.20 },
-  { label: 'Titanium', E: 116e9, nu: 0.34 },
-]
+const LAST_STEP = 20
 
-export default function Controls({
-  mode,
-  params, setParams,
-  viewMode, setViewMode,
-  dispScale, setDispScale,
-  loadType, setLoadType,
-  showOriginal, setShowOriginal,
-  meshData, problemType,
-  yieldStrength, setYieldStrength,
-  compareMode, toggleCompareMode,
-  compareNx, setCompareNx,
-  compareNy, setCompareNy,
-  meshDensity, setMeshDensity,
-  snapToGrid, setSnapToGrid,
-  customLoads, setCustomLoads,
-  onOpenConvergence,
-  onSaveProject,
-  onLoadProject,
-  showVectors, setShowVectors,
-  vectorDensity, setVectorDensity,
-  crackElemIdx,
-  propStepIdx, propSteps, propComputing,
-  propSpeed, setPropSpeed,
-  propPlaying,
-  onRunPropagation,
-  onStopPropagation,
-  onReplayCrack,
-  onExportPng,
-  onExportReport,
-}) {
-  const fileInputRef = useRef(null)
-  const set = (key) => (e) => {
-    const n = parseFloat(e.target.value)
-    setParams((p) => ({ ...p, [key]: isNaN(n) ? e.target.value : n }))
-  }
-  const setInt = (key) => (e) => {
-    const n = parseInt(e.target.value)
-    if (!isNaN(n)) setParams((p) => ({ ...p, [key]: n }))
-  }
+// Small schematic of each model: gray = support, blue = load.
+const THUMBS = {
+  cantilever:       { part: 'M8 13h38v8H8z', support: 'M8 8v18', load: 'M44 2v8' },
+  simply_supported: { part: 'M6 11h42v7H6z', support: 'M10 19l-4 7h8zM44 19l-4 7h8z', load: 'M27 1v7' },
+  fixed_fixed:      { part: 'M8 13h38v8H8z', support: 'M8 8v18M46 8v18', load: 'M27 2v8' },
+  plate_hole:       { part: 'M14 4h24v24H14zM26 11a5 5 0 1 0 0 10 5 5 0 0 0 0-10z', support: 'M14 3v26', load: 'M41 16h8' },
+  l_bracket:        { part: 'M14 5h9v14h19v9H14z', support: 'M11 5h15', load: 'M40 8v8' },
+  t_beam:           { part: 'M7 9h40v7H32v11H22V16H7z', support: 'M20 29h14', load: 'M14 1v5M27 1v5M40 1v5' },
+  beam_hole:        { part: 'M8 11h38v12H8zM27 13.500a3.500 3.500 0 1 0 0 7 3.500 3.500 0 0 0 0-7z', support: 'M8 7v20', load: 'M44 1v7' },
+}
 
+function ModelThumb({ id }) {
+  const t = THUMBS[id]
+  return (
+    <svg viewBox="0 0 54 32" className="model-thumb" aria-hidden="true">
+      <path className="thumb-part" d={t.part} fillRule="evenodd" />
+      <path className="thumb-support" d={t.support} />
+      <path className="thumb-load" d={t.load} />
+    </svg>
+  )
+}
+
+export default function Controls(props) {
+  const { mode, problemType, onSelectProblem, onDraw, params, setParams } = props
   const isDraw = mode === 'draw'
-  const isCrack = mode === 'crack'
-  const isRectBeam = !isDraw && ['cantilever', 'simply_supported', 'fixed_fixed'].includes(problemType)
-
-  const activePreset = MATERIAL_PRESETS.find(
-    (m) => Math.abs(m.E - params.E) < 1e9 && Math.abs(m.nu - params.nu) < 0.005,
-  )?.label ?? ''
-
-  const yPa          = yieldStrength && parseFloat(yieldStrength) > 0 ? parseFloat(yieldStrength) * 1e6 : null
-  const failingCount = yPa && meshData ? meshData.von_mises.filter((vm) => vm > yPa).length : 0
-  const marginalCount = yPa && meshData ? meshData.von_mises.filter((vm) => vm > yPa / 2 && vm <= yPa).length : 0
-  const safeCount    = yPa && meshData ? meshData.von_mises.filter((vm) => vm <= yPa / 2).length : 0
-  const minFoS       = yPa && meshData && meshData.max_von_mises > 0
-    ? yPa / meshData.max_von_mises : null
+  const set = (key) => (v) => setParams((p) => ({ ...p, [key]: v }))
 
   return (
-    <aside className="controls">
-      <div className="controls-inner">
+    <aside className="sidebar" aria-label="Setup">
+      {mode === 'crack' && <FractureGroup {...props} />}
 
-        {/* ── Section 1: VIEW ── */}
-        <div className="bp-section bp-view">
-          <span className="bp-header">View</span>
-          <div className="bp-body">
-            <div className="segmented segmented-view">
-              {[
-                { id: 'undeformed', label: 'Mesh' },
-                { id: 'deformed',   label: 'Deformed' },
-                { id: 'stress',     label: 'Stress' },
-                { id: 'safety',     label: 'Safety' },
-              ].map(({ id, label }) => (
-                <button
-                  key={id}
-                  className={`segmented-btn${viewMode === id ? ' active' : ''}`}
-                  onClick={() => setViewMode(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            {viewMode !== 'undeformed' && viewMode !== 'safety' && (
-              <div className="slider-row">
-                <span className="field-label" style={{ flexShrink: 0 }}>Scale</span>
-                <input
-                  type="range" min="1" max="20000"
-                  value={dispScale}
-                  onChange={(e) => setDispScale(parseInt(e.target.value))}
-                  title="Displacement scale"
-                />
-                <span className="slider-value">{dispScale}×</span>
-              </div>
-            )}
-
-            {viewMode === 'deformed' && (
-              <button
-                className={`bp-link-btn${showOriginal ? ' active' : ''}`}
-                onClick={() => setShowOriginal(!showOriginal)}
-                title="Toggle between deformed shape and original undeformed mesh"
-              >
-                {showOriginal ? '↩ Back to Deformed' : '⟷ Compare Original'}
+      {!isDraw && (
+        <Group title="Model" footer={PROBLEMS[problemType].desc}>
+          <div className="model-grid">
+            {Object.entries(PROBLEMS).map(([id, p]) => (
+              <button key={id} type="button" className="model-tile" aria-pressed={problemType === id}
+                title={p.desc} onClick={() => onSelectProblem(id)}>
+                <ModelThumb id={id} />
+                {p.label}
               </button>
-            )}
-
-            <div className="vectors-row">
-              <button
-                className={`bp-link-btn${showVectors ? ' active' : ''}`}
-                onClick={() => setShowVectors(!showVectors)}
-                disabled={!meshData}
-                title="Overlay principal stress direction arrows on each element"
-              >
-                {showVectors ? '⊕ Vectors: On' : '○ Vectors'}
-              </button>
-              {showVectors && (
-                <div className="slider-row vectors-density">
-                  <input
-                    type="range" min="1" max="5"
-                    value={vectorDensity}
-                    onChange={(e) => setVectorDensity(parseInt(e.target.value))}
-                    title="Arrow density — show every Nth element"
-                  />
-                  <span className="slider-value">÷{vectorDensity}</span>
-                </div>
-              )}
-            </div>
+            ))}
+            <button type="button" className="model-tile model-tile-wide" onClick={onDraw}>
+              <Icon name="pencil" size={24} />
+              Draw your own
+            </button>
           </div>
-        </div>
+        </Group>
+      )}
 
-        {/* ── Section 2: MESH ── */}
-        <div className="bp-section bp-mesh">
-          <span className="bp-header">Mesh</span>
-          <div className="bp-body">
-            {!isDraw ? (
-              <>
-                <div className="bp-grid-2x2">
-                  <Field label="Elem X">
-                    <input type="number" min="1" max="80" value={params.nx} onChange={setInt('nx')} />
-                  </Field>
-                  <Field label="Elem Y">
-                    <input type="number" min="1" max="40" value={params.ny} onChange={setInt('ny')} />
-                  </Field>
-                  <Field label="Width (m)">
-                    <input type="number" step="0.1" min="0.1" value={params.width} onChange={set('width')} />
-                  </Field>
-                  <Field label="Height (m)">
-                    <input type="number" step="0.05" min="0.05" value={params.height} onChange={set('height')} />
-                  </Field>
-                </div>
-                <div className="bp-compare-row">
-                  <button
-                    className={`bp-icon-btn${compareMode ? ' active' : ''}`}
-                    onClick={toggleCompareMode}
-                    title="Compare two mesh densities side by side"
-                  >
-                    {compareMode ? '⊠' : '⊞'}
-                  </button>
-                  {compareMode && (
-                    <>
-                      <input
-                        type="number" min="1" max="80" className="bp-mini-input"
-                        value={compareNx}
-                        title="Compare Elements X"
-                        onChange={(e) => setCompareNx(Math.max(1, parseInt(e.target.value) || 1))}
-                      />
-                      <input
-                        type="number" min="1" max="40" className="bp-mini-input"
-                        value={compareNy}
-                        title="Compare Elements Y"
-                        onChange={(e) => setCompareNy(Math.max(1, parseInt(e.target.value) || 1))}
-                      />
-                    </>
-                  )}
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="slider-field">
-                  <span className="field-label">Mesh Density</span>
-                  <div className="slider-row">
-                    <input
-                      type="range" min="6" max="36"
-                      value={meshDensity}
-                      onChange={(e) => setMeshDensity(parseInt(e.target.value))}
-                    />
-                    <span className="slider-value">{meshDensity}</span>
-                  </div>
-                </div>
-                <button
-                  className={`bp-link-btn${snapToGrid ? ' active' : ''}`}
-                  onClick={() => setSnapToGrid(!snapToGrid)}
-                  title="Snap drawn points to the nearest grid intersection"
-                >
-                  {snapToGrid ? '◫ Grid: On' : '◫ Grid: Off'}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+      {isDraw && <DrawingGroup {...props} />}
 
-        {/* ── Section 3: MATERIAL ── */}
-        <div className="bp-section bp-material">
-          <span className="bp-header">Material</span>
-          <div className="bp-body">
-            <select
-              className="preset-select"
-              value={activePreset}
-              onChange={(e) => {
-                const m = MATERIAL_PRESETS.find((m) => m.label === e.target.value)
-                if (m) setParams((p) => ({ ...p, E: m.E, nu: m.nu }))
-              }}
-            >
-              <option value="" disabled>Preset…</option>
-              {MATERIAL_PRESETS.map((m) => (
-                <option key={m.label} value={m.label}>{m.label}</option>
-              ))}
-            </select>
+      <LoadGroup {...props} />
+      <MaterialGroup {...props} />
 
-            <Row>
-              <Field label="E (GPa)">
-                <input
-                  type="number" step="10" min="0.001"
-                  value={+(params.E / 1e9).toPrecision(4)}
-                  onChange={(e) => setParams((p) => ({ ...p, E: parseFloat(e.target.value) * 1e9 }))}
-                />
-              </Field>
-              <Field label="ν">
-                <input type="number" step="0.01" min="0.01" max="0.49" value={params.nu} onChange={set('nu')} />
-              </Field>
-            </Row>
-          </div>
-        </div>
+      {!isDraw && (
+        <Group title="Size">
+          <NumberRow label="Width" unit="m" value={params.width} min={0.05} max={100} step={0.1} onChange={set('width')} />
+          <NumberRow label="Height" unit="m" value={params.height} min={0.05} max={100} step={0.05} onChange={set('height')} />
+        </Group>
+      )}
 
-        {/* ── Section 4: LOAD ── */}
-        <div className="bp-section bp-load">
-          <span className="bp-header">Load</span>
-          <div className="bp-body">
-            <div className="segmented segmented-sm">
-              {isRectBeam && (
-                <button
-                  className={`segmented-btn${loadType === 'point' ? ' active' : ''}`}
-                  onClick={() => setLoadType('point')}
-                  title="Single force at a point"
-                >
-                  Point
-                </button>
-              )}
-              {isRectBeam && (
-                <button
-                  className={`segmented-btn${loadType === 'distributed' ? ' active' : ''}`}
-                  onClick={() => setLoadType('distributed')}
-                  title="Uniform load along entire top edge"
-                >
-                  Dist.
-                </button>
-              )}
-              {!isRectBeam && (
-                <button
-                  className={`segmented-btn${loadType !== 'custom' ? ' active' : ''}`}
-                  onClick={() => setLoadType('point')}
-                  title="Single force at the load node"
-                >
-                  Point
-                </button>
-              )}
-              <button
-                className={`segmented-btn${loadType === 'custom' ? ' active' : ''}`}
-                onClick={() => setLoadType('custom')}
-                title="Click nodes on the solved mesh to place loads"
-              >
-                Custom
-              </button>
-            </div>
-
-            {loadType === 'custom' ? (
-              <div className="bp-custom-load">
-                <span className="bp-subtext">
-                  {customLoads.length > 0
-                    ? `${customLoads.length} load${customLoads.length === 1 ? '' : 's'} placed`
-                    : 'Click any node on the solved mesh'}
-                </span>
-                {customLoads.length > 0 && (
-                  <button
-                    className="bp-link-btn"
-                    onClick={() => { setCustomLoads([]); setLoadType('point') }}
-                  >
-                    ✕ Clear Loads
-                  </button>
-                )}
-              </div>
-            ) : (
-              <>
-                <Field label="Force (N)">
-                  <input type="number" step="1000" value={params.load} onChange={set('load')} />
-                </Field>
-                {isRectBeam && loadType === 'distributed' && (
-                  <span className="bp-subtext">w = {(params.load / params.width / 1000).toFixed(2)} kN/m</span>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* ── Section 5: ANALYSIS ── */}
-        <div className="bp-section bp-analysis">
-          <span className="bp-header">Analysis</span>
-          <div className="bp-body">
-            <Field label="Yield σ (MPa)">
-              <input
-                type="number"
-                step="10"
-                min="1"
-                placeholder="e.g. 250"
-                value={yieldStrength}
-                onChange={(e) => setYieldStrength(e.target.value)}
-              />
-            </Field>
-
-            {minFoS !== null && (
-              <div className="bp-fos-inline">
-                <span className={`fos-val ${minFoS < 1 ? 'fos-fail' : minFoS < 1.5 ? 'fos-warn' : 'fos-ok'}`}>
-                  {minFoS.toFixed(2)}×
-                </span>
-                <span className="bp-subtext" style={{ color: failingCount > 0 ? 'var(--red)' : 'var(--green)' }}>
-                  {failingCount > 0 ? `${failingCount} fail` : 'All OK'}
-                </span>
-              </div>
-            )}
-
-            {isCrack && (
-              <>
-                <span className="bp-subtext crack-status-text">
-                  {propComputing
-                    ? `Computing… ${propSteps.length} / 21`
-                    : propStepIdx >= 0 && propSteps.length > 0
-                      ? `Step ${propStepIdx + 1}/${propSteps.length} · ${((propSteps[propStepIdx]?.loadFactor ?? 0) * 100).toFixed(0)}% load`
-                      : crackElemIdx !== null
-                        ? 'Crack placed — click Propagate'
-                        : 'Click mesh element to place crack'}
-                </span>
-
-                <button
-                  className="propagate-panel-btn"
-                  onClick={propPlaying ? onStopPropagation : propSteps.length > 0 ? onReplayCrack : onRunPropagation}
-                  disabled={propComputing || crackElemIdx === null || !yieldStrength}
-                  title={
-                    !yieldStrength ? 'Enter a yield strength first'
-                    : crackElemIdx === null ? 'Click an element to place a crack first'
-                    : undefined
-                  }
-                >
-                  {propComputing
-                    ? <><span className="spinner spinner-dark" /> Computing…</>
-                    : propPlaying ? '■ Stop'
-                    : propSteps.length > 0 ? '▶ Replay'
-                    : '▶ Propagate'}
-                </button>
-
-                <div className="slider-row">
-                  <span className="field-label" style={{ flexShrink: 0 }}>Speed</span>
-                  <input
-                    type="range" min="50" max="2000"
-                    value={propSpeed}
-                    onChange={(e) => setPropSpeed(parseInt(e.target.value))}
-                    title="Animation speed — ms per step"
-                  />
-                  <span className="slider-value">{propSpeed}ms</span>
-                </div>
-              </>
-            )}
-
-            {viewMode === 'safety' && yPa && meshData && (
-              <div className="bp-safety-breakdown">
-                <span className="safety-stat safety-fail">✗ {failingCount} fail</span>
-                <span className="safety-stat safety-marginal">! {marginalCount} marginal</span>
-                <span className="safety-stat safety-safe">✓ {safeCount} safe</span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* ── Section 6: RESULTS ── */}
-        <div className="bp-section bp-results">
-          <span className="bp-header">Results</span>
-          <div className="bp-stat-row">
-            <StatCard label="Max U"   value={meshData ? fmtDisp(meshData.max_displacement) : '–'} />
-            <StatCard label="Max σ"   value={meshData ? fmtStress(meshData.max_von_mises) : '–'} />
-            <StatCard label="Nodes"   value={meshData ? meshData.nodes.length : '–'} />
-            <StatCard label="Elems"   value={meshData ? meshData.elements.length : '–'} />
-            <StatCard label="DOFs"    value={meshData ? meshData.nodes.length * 2 : '–'} />
-          </div>
-        </div>
-
-        {/* ── Section 7: ACTIONS ── */}
-        <div className="bp-section bp-actions">
-          <span className="bp-header">Actions</span>
-          <div className="bp-body">
-            <div className="actions-grid">
-              <button className="action-btn" onClick={onSaveProject} title="Download current settings as a JSON file">
-                ↓ Save
-              </button>
-              <button className="action-btn" onClick={() => fileInputRef.current?.click()} title="Restore settings from a saved JSON file">
-                ↑ Load
-              </button>
-              <button className="action-btn" onClick={onOpenConvergence} disabled={!meshData} title="Run a mesh convergence study">
-                ≈ Converge
-              </button>
-              <button className="action-btn" onClick={onExportPng} disabled={!meshData} title="Export stress map as PNG">
-                ↓ PNG
-              </button>
-              <button className="action-btn" onClick={onExportReport} disabled={!meshData} title="Export PDF report">
-                ↓ Report
-              </button>
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".json"
-              style={{ display: 'none' }}
-              onChange={onLoadProject}
-            />
-          </div>
-        </div>
-
-      </div>
+      <MeshGroup {...props} />
     </aside>
   )
 }
 
-function fmtDisp(m) {
-  const mm = m * 1000
-  if (mm < 0.1) return `${(m * 1e6).toPrecision(3)} um`
-  if (mm < 10)  return `${mm.toPrecision(3)} mm`
-  return `${mm.toFixed(1)} mm`
-}
+function FractureGroup({
+  params, setParams, meshData, yieldStrength, crackElemIdx, onClearCrack,
+  propSteps, propStepIdx, propComputing, propPlaying, propOutcome, propSpeed, setPropSpeed,
+  onSeekStep, onRunPropagation, onStopPropagation, onReplayCrack,
+}) {
+  const yPa = yieldPascals(yieldStrength)
+  const placed = crackElemIdx !== null
+  const factor = yPa && meshData?.max_von_mises > 0 ? yPa / meshData.max_von_mises : null
+  const tooWeak = placed && propSteps.length === 0 && !propComputing && factor > 1
+  const step = propSteps[propStepIdx]
 
-function fmtStress(pa) {
-  const mpa = pa / 1e6
-  if (mpa >= 1000) return `${(mpa / 1000).toPrecision(3)} GPa`
-  if (mpa >= 1)    return `${mpa.toPrecision(3)} MPa`
-  return `${(pa / 1000).toPrecision(3)} kPa`
-}
+  let status = 'Click the part where you want the notch.'
+  if (placed && !yPa) status = 'Enter a yield strength under Material to run the test.'
+  else if (propComputing) status = `Calculating step ${propSteps.length + 1} of ${LAST_STEP + 1}…`
+  else if (propOutcome) status = propOutcome
+  else if (tooWeak) status = `This load is too small to break the part. It would take about ${fmtFactor(factor)} times more.`
+  else if (placed) status = 'Ready. The load will rise from zero to the full force.'
 
-function Row({ children }) {
-  return <div className="field-row">{children}</div>
-}
-
-function Field({ label, children }) {
   return (
-    <label className="field">
-      <span className="field-label">{label}</span>
-      {children}
-    </label>
+    <Group title="Fracture test">
+      <div className="fracture">
+        <p role="status">{status}</p>
+        {tooWeak && (
+          <button type="button" className="btn"
+            onClick={() => setParams((p) => ({ ...p, load: Math.round((p.load * factor * 1.5) / 1000) * 1000 }))}>
+            Use a load that breaks it
+          </button>
+        )}
+        <div className="button-row">
+          <button type="button" className="btn btn-primary" disabled={propComputing || !placed || !yPa}
+            onClick={propPlaying ? onStopPropagation : propSteps.length > 0 ? onReplayCrack : onRunPropagation}>
+            <Icon name={propPlaying ? 'stop' : propSteps.length > 0 ? 'replay' : 'play'} size={15} />
+            {propPlaying ? 'Pause' : propSteps.length > 0 ? 'Replay' : 'Run test'}
+          </button>
+          {placed && (
+            <button type="button" className="btn" disabled={propComputing} onClick={onClearCrack}>Remove notch</button>
+          )}
+        </div>
+      </div>
+      {propSteps.length > 1 && !propComputing && (
+        <>
+          <SliderRow label="Applied load" valueText={`${Math.round((step?.loadFactor ?? 0) * 100)}%`}
+            min={0} max={propSteps.length - 1} value={Math.max(0, propStepIdx)}
+            onChange={(e) => onSeekStep(parseInt(e.target.value, 10))} />
+          <Row label="Speed">
+            <Segmented label="Playback speed" value={propSpeed} onChange={setPropSpeed}
+              options={[{ id: 800, label: 'Slow' }, { id: 400, label: 'Normal' }, { id: 120, label: 'Fast' }]} />
+          </Row>
+        </>
+      )}
+    </Group>
   )
 }
 
-function StatCard({ label, value }) {
+function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, shapePoints, onEditShape, onResetShape }) {
   return (
-    <div className="stat-card">
-      <span className="stat-label">{label}</span>
-      <span className="stat-value">{value}</span>
-    </div>
+    <Group title="Drawing" footer="The left edge is held in place. The load acts on the right edge.">
+      <ToggleRow label="Snap to grid" checked={snapToGrid} onChange={setSnapToGrid} />
+      {shapePoints.length > 0 && (
+        <div className="row button-row">
+          {customMeshData && <button type="button" className="btn" onClick={onEditShape}>Edit shape</button>}
+          <button type="button" className="btn btn-destructive" onClick={onResetShape}>Start over</button>
+        </div>
+      )}
+    </Group>
+  )
+}
+
+function LoadGroup({
+  mode, problemType, params, setParams, loadType, onLoadType, customLoads, onClearLoads, customMeshData,
+}) {
+  const isRect = mode !== 'draw' && RECT_BEAMS.includes(problemType)
+  const pullOnly = mode !== 'draw' && PROBLEMS[problemType].loadAxis === 'pull'
+  const isCustom = loadType === 'custom'
+  const canPlace = mode === 'preset' || (mode === 'draw' && customMeshData)
+  const options = isRect
+    ? [{ id: 'point', label: 'One point' }, { id: 'distributed', label: 'Spread' }]
+    : [{ id: 'point', label: 'Standard' }]
+  if (canPlace) options.push({ id: 'custom', label: 'Custom' })
+
+  const setMagnitude = (kN) => setParams((p) => ({ ...p, load: (p.load > 0 ? 1 : -1) * kN * 1000 }))
+
+  return (
+    <Group title="Load">
+      {options.length > 1 && (
+        <Row>
+          <Segmented label="Load type" className="segmented-fill" options={options} value={loadType} onChange={onLoadType} />
+        </Row>
+      )}
+      {isCustom ? (
+        <div className="row">
+          <span className="row-note">
+            {customLoads.length === 0
+              ? 'Click any dot on the part to add a load.'
+              : `${customLoads.length} load${customLoads.length === 1 ? '' : 's'} placed. Click a dot to edit it.`}
+          </span>
+          {customLoads.length > 0 && <button type="button" className="btn" onClick={onClearLoads}>Clear</button>}
+        </div>
+      ) : (
+        <>
+          <NumberRow label={loadType === 'distributed' ? 'Total force' : 'Force'} unit="kN" min={0} step={1}
+            value={+(Math.abs(params.load) / 1000).toPrecision(6)} onChange={setMagnitude} />
+          {!pullOnly && (
+            <Row label="Direction">
+              <Segmented label="Load direction" value={params.load > 0 ? 'up' : 'down'}
+                options={[{ id: 'down', label: 'Down' }, { id: 'up', label: 'Up' }]}
+                onChange={(d) => setParams((p) => ({ ...p, load: (d === 'up' ? 1 : -1) * Math.abs(p.load) }))} />
+            </Row>
+          )}
+        </>
+      )}
+    </Group>
+  )
+}
+
+function MaterialGroup({ params, setParams, yieldStrength, setYieldStrength }) {
+  const material = matchMaterial(params)
+  return (
+    <Group title="Material" footer={material?.label === 'Concrete'
+      ? 'Concrete cracks instead of yielding, so choose your own stress limit.'
+      : 'Yield strength is the stress at which the material bends for good.'}>
+      <label className="row">
+        <span className="row-label">Material</span>
+        <select value={material?.label ?? ''}
+          onChange={(e) => {
+            const m = MATERIALS.find((x) => x.label === e.target.value)
+            setParams((p) => ({ ...p, E: m.E, nu: m.nu }))
+            setYieldStrength(m.yieldMPa)
+          }}>
+          {!material && <option value="" disabled>Custom</option>}
+          {MATERIALS.map((m) => <option key={m.label}>{m.label}</option>)}
+        </select>
+      </label>
+      <NumberRow label="Yield strength" unit="MPa" min={1} step={10} optional placeholder="None"
+        value={yieldStrength} onChange={(v) => setYieldStrength(String(v))} />
+      <NumberRow label="Stiffness" unit="GPa" min={0.001} step={10}
+        value={+(params.E / 1e9).toPrecision(4)} onChange={(v) => setParams((p) => ({ ...p, E: v * 1e9 }))} />
+      <NumberRow label="Poisson’s ratio" min={0.01} max={0.49} step={0.01}
+        value={params.nu} onChange={(v) => setParams((p) => ({ ...p, nu: v }))} />
+    </Group>
+  )
+}
+
+const DETAIL = [
+  { id: 'coarse', label: 'Coarse', factor: 0.5 },
+  { id: 'standard', label: 'Standard', factor: 1 },
+  { id: 'fine', label: 'Fine', factor: 1.5 },
+]
+
+function MeshGroup({
+  mode, problemType, params, setParams, meshDensity, setMeshDensity, loadType, meshData,
+  compareMode, toggleCompareMode, compareNx, setCompareNx, compareNy, setCompareNy, onOpenConvergence,
+}) {
+  const [open, setOpen] = useState(false)
+  const isCustom = loadType === 'custom'
+  const base = PROBLEMS[problemType].defaults
+  const sizeFor = (f) => ({ nx: Math.min(80, Math.round(base.nx * f)), ny: Math.min(40, Math.round(base.ny * f)) })
+  const active = DETAIL.find((d) => {
+    const s = sizeFor(d.factor)
+    return s.nx === params.nx && s.ny === params.ny
+  })?.id
+  const nodeNote = isCustom ? 'Not available with custom loads' : undefined
+
+  return (
+    <Group title="Mesh" footer="A finer mesh is more accurate but slower to solve.">
+      {mode === 'draw' ? (
+        <SliderRow label="Detail" valueText={String(meshDensity)} min={6} max={36} value={meshDensity}
+          onChange={(e) => setMeshDensity(parseInt(e.target.value, 10))} />
+      ) : (
+        <>
+          <Row>
+            <Segmented label="Mesh detail" className="segmented-fill" options={DETAIL} value={active}
+              onChange={(id) => setParams((p) => ({ ...p, ...sizeFor(DETAIL.find((d) => d.id === id).factor) }))} />
+          </Row>
+          <button type="button" className="row row-disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <span className="row-label">Advanced</span>
+            <Icon name="chevron" size={14} />
+          </button>
+          {open && (
+            <>
+              <NumberRow label="Columns" integer min={1} max={80} step={1} value={params.nx}
+                onChange={(nx) => setParams((p) => ({ ...p, nx }))} />
+              <NumberRow label="Rows" integer min={1} max={40} step={1} value={params.ny}
+                onChange={(ny) => setParams((p) => ({ ...p, ny }))} />
+              {mode === 'preset' && (
+                <ToggleRow label="Compare two meshes" checked={compareMode} onChange={toggleCompareMode}
+                  disabled={isCustom} title={nodeNote} />
+              )}
+              {mode === 'preset' && compareMode && (
+                <>
+                  <NumberRow label="Second: columns" integer min={1} max={80} step={1} value={compareNx} onChange={setCompareNx} />
+                  <NumberRow label="Second: rows" integer min={1} max={40} step={1} value={compareNy} onChange={setCompareNy} />
+                </>
+              )}
+            </>
+          )}
+        </>
+      )}
+      {mode !== 'crack' && (
+        <div className="row">
+          <button type="button" className="btn btn-block" disabled={!meshData || isCustom} title={nodeNote}
+            onClick={onOpenConvergence}>
+            Check mesh accuracy…
+          </button>
+        </div>
+      )}
+    </Group>
   )
 }

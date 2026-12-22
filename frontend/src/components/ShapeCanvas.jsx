@@ -1,11 +1,12 @@
 import { useState, useRef, useEffect } from 'react'
 import * as d3 from 'd3'
+import { Icon } from './ui'
 
 const SNAP_RADIUS = 14
-const GRID_PX     = 24 // must match the .shape-canvas background-size pitch in App.css
+const GRID_PX     = 24 // grid pitch at 100% zoom; the background scales with it
 
 export default function ShapeCanvas({
-  points, closed, onAddPoint, onClose, containerRef, snapEnabled,
+  points, closed, onAddPoint, onClose, containerRef, snapEnabled, pxPerMeter,
   onUndo, onRedo, canUndo, canRedo,
 }) {
   const [cursor, setCursor] = useState(null)
@@ -27,7 +28,8 @@ export default function ShapeCanvas({
     const zoomBehavior = d3.zoom()
       .scaleExtent([0.4, 8])
       .on('zoom', (event) => setTransform(event.transform))
-    svgSel.call(zoomBehavior)
+    // Double-click closes the shape, so it must not also zoom
+    svgSel.call(zoomBehavior).on('dblclick.zoom', null)
     zoomBehaviorRef.current = zoomBehavior
     return () => svgSel.on('.zoom', null)
   }, [])
@@ -40,20 +42,12 @@ export default function ShapeCanvas({
     return transformRef.current.invert([e.clientX - rect.left, e.clientY - rect.top])
   }
 
-  // The grid pattern is a fixed-pitch CSS background painted in screen space
-  // (unaffected by the zoom transform), so snapping rounds the cursor to the
-  // nearest grid intersection in screen space first, then inverts that back
-  // into local storage space — keeping the snapped dot visually on the grid.
-  const getSnappedLocalPoint = (e) => {
-    const rect = containerRef.current.getBoundingClientRect()
-    const sx = e.clientX - rect.left
-    const sy = e.clientY - rect.top
-    const snappedScreen = [Math.round(sx / GRID_PX) * GRID_PX, Math.round(sy / GRID_PX) * GRID_PX]
-    return transformRef.current.invert(snappedScreen)
-  }
+  const getSnappedLocalPoint = (e) =>
+    getLocalPoint(e).map((v) => Math.round(v / GRID_PX) * GRID_PX)
 
   const handleClick = (e) => {
-    if (closed) return
+    // detail > 1 is the second click of a double-click, not a new corner
+    if (closed || e.detail > 1) return
     const [x, y] = snapEnabled ? getSnappedLocalPoint(e) : getLocalPoint(e)
     if (points.length >= 3) {
       const [fx, fy] = points[0]
@@ -106,6 +100,15 @@ export default function ShapeCanvas({
       .call(zoomBehaviorRef.current.transform, d3.zoomIdentity)
   }
 
+  const grid = GRID_PX * transform.k
+  const gridStyle = {
+    backgroundSize: `${grid}px ${grid}px`,
+    backgroundPosition: `${transform.x}px ${transform.y}px`,
+  }
+  const last = points[points.length - 1]
+  const tip  = snapPoint || cursor
+  const length = last && tip && !closed ? Math.hypot(tip[0] - last[0], tip[1] - last[1]) / pxPerMeter : 0
+
   const polyStr = points.map((p) => p.join(',')).join(' ')
 
   return (
@@ -113,6 +116,9 @@ export default function ShapeCanvas({
       <svg
         ref={svgElRef}
         className="shape-canvas"
+        style={gridStyle}
+        role="img"
+        aria-label="Drawing area"
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
         onMouseMove={handleMouseMove}
@@ -149,6 +155,13 @@ export default function ShapeCanvas({
             <circle key={i} cx={x} cy={y} r={4} className="shape-point" vectorEffect="non-scaling-stroke" />
           ))}
 
+          {length > 0.01 && (
+            <text className="shape-length" x={(last[0] + tip[0]) / 2} y={(last[1] + tip[1]) / 2 - 10 / transform.k}
+              fontSize={13 / transform.k} strokeWidth={4 / transform.k}>
+              {length.toFixed(2)} m
+            </text>
+          )}
+
           {snapEnabled && !closed && snapPoint && (
             <circle
               cx={snapPoint[0]} cy={snapPoint[1]} r={3.5}
@@ -159,27 +172,26 @@ export default function ShapeCanvas({
         </g>
       </svg>
 
-      {(points.length > 0 || canUndo || canRedo) && (
-        <div className="shape-canvas-toolbar">
-          <button
-            className="shape-canvas-icon-btn"
-            onClick={onUndo}
-            disabled={!canUndo}
-            title="Undo last point (⌘Z)"
-          >
-            ↶
-          </button>
-          <button
-            className="shape-canvas-icon-btn"
-            onClick={onRedo}
-            disabled={!canRedo}
-            title="Redo (⌘⇧Z)"
-          >
-            ↷
-          </button>
-          <button className="shape-canvas-icon-btn" onClick={resetView} title="Reset zoom & pan">⤢</button>
+      {points.length === 0 && (
+        <div className="draw-empty">
+          <Icon name="pencil" size={34} />
+          <h2>Draw your part</h2>
+          <p>Click to place each corner. Click the first corner again to close the shape.</p>
+          <p>Each grid square is {GRID_PX / pxPerMeter} m.</p>
         </div>
       )}
+
+      <div className="canvas-tools">
+        <button className="btn btn-icon" onClick={onUndo} disabled={!canUndo} aria-label="Undo" title="Undo (⌘Z)">
+          <Icon name="undo" />
+        </button>
+        <button className="btn btn-icon" onClick={onRedo} disabled={!canRedo} aria-label="Redo" title="Redo (⇧⌘Z)">
+          <Icon name="redo" />
+        </button>
+        <button className="btn btn-icon" onClick={resetView} aria-label="Reset zoom" title="Reset zoom">
+          <Icon name="fit" />
+        </button>
+      </div>
     </>
   )
 }

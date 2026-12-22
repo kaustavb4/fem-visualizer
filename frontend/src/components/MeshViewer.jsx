@@ -1,11 +1,29 @@
 import { useEffect, useRef, useState, useId, forwardRef, useImperativeHandle } from 'react'
 import * as d3 from 'd3'
-import { PROBLEMS } from '../App'
+import { NumberRow } from './ui'
+import { PROBLEMS, RECT_BEAMS, fmtDisp, fmtForce, fmtStress, matchMaterial, yieldPascals } from '../problems'
 
-// top: 70 = room for annotation callouts floating above force arrow
-// right: 160 = 36px gap + 16px bar + 50px tick labels + 14px rotated text + slack
-const M_FULL    = { top: 70, right: 160, bottom: 48, left: 56 }
-const M_COMPACT = { top: 50, right: 110, bottom: 36, left: 40 }
+// top/bottom leave room for the callouts, right for the color legend
+const M_FULL    = { top: 92, right: 124, bottom: 92, left: 48 }
+const M_COMPACT = { top: 56, right: 78, bottom: 44, left: 32 }
+
+// The drawing is exported as a standalone image, so it uses literal colors
+// instead of CSS variables. Keep `bg` in step with --canvas in App.css.
+const PALETTES = {
+  light: {
+    bg: '#ffffff', ink: '#1d1d1f', ink2: '#6e6e73', hairline: 'rgba(0,0,0,0.12)',
+    meshFill: '#eef3fa', meshStroke: '#7d8ea6', ghost: 'rgba(0,0,0,0.3)',
+    bubble: '#ffffff', bubbleStroke: 'rgba(0,0,0,0.16)', muted: '#e3e3e8', failed: '#1d1d1f',
+  },
+  dark: {
+    bg: '#1c1c1e', ink: '#f5f5f7', ink2: '#a1a1a6', hairline: 'rgba(255,255,255,0.16)',
+    meshFill: '#26303d', meshStroke: '#74869e', ghost: 'rgba(255,255,255,0.35)',
+    bubble: '#2c2c2e', bubbleStroke: 'rgba(255,255,255,0.2)', muted: '#3a3a3c', failed: '#000000',
+  },
+}
+const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
+
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 // Geometry constants — must match fem.py
 const L_BRACKET_LEG_FRAC = 0.35
@@ -27,7 +45,8 @@ const MeshViewer = forwardRef(function MeshViewer({
   meshData, viewMode, dispScale, params, showOriginal, yieldStrength, compact,
   loadType, customLoads, setCustomLoads,
   showVectors, vectorDensity,
-  crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace,
+  crackMode, crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace,
+  theme, scaleToYield, showPeaks = true,
 }, ref) {
   const svgRef          = useRef(null)
   const containerRef    = useRef(null)
@@ -38,22 +57,33 @@ const MeshViewer = forwardRef(function MeshViewer({
   // Re-triggerable from the Replay button; (re)assigned on every redraw so it
   // always closes over the latest drawFrame/dispScale.
   const replayWaveRef   = useRef(null)
+  const settleRef       = useRef(null) // skips any animation to its final frame
   // Namespaces the wave mask/gradient ids so multiple MeshViewer instances
   // (e.g. the two compare-mode panels) never collide on the same SVG id.
-  const instanceId      = useId()
+  const instanceId      = useId().replace(/[^\w-]/g, '')
+  const [size, setSize] = useState({ w: 0, h: 0 })
 
-  // Set in its own effect (deps: [meshData] only) and consumed by the main
-  // draw effect below. Kept separate — rather than comparing meshData
-  // against a ref mutated inline inside the draw effect — because in dev
-  // StrictMode React runs effects twice per commit; mutating the comparison
-  // ref inline made the second invocation always see "no change" and skip
-  // the entrance animation on every solve. A dedicated effect still fires
-  // twice under StrictMode, but idempotently (sets the same flag both
-  // times), so the draw effect reliably sees one true reading per solve.
-  const newSolvePendingRef = useRef(false)
   useEffect(() => {
-    newSolvePendingRef.current = true
-  }, [meshData])
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect
+      setSize({ w: Math.round(width), h: Math.round(height) })
+    })
+    observer.observe(containerRef.current)
+    return () => observer.disconnect()
+  }, [])
+
+  // The entrance animation plays when a different model appears, not on every
+  // live update while someone is adjusting a value. The flag is cleared by the
+  // animation's first frame rather than here, because StrictMode runs effects
+  // twice on mount and the second run must still see it.
+  const newSolvePendingRef = useRef(false)
+  const lastModelRef       = useRef(null)
+  const modelKey           = meshData?.problem_type
+  useEffect(() => {
+    if (!modelKey || lastModelRef.current === modelKey) return
+    lastModelRef.current = modelKey
+    newSolvePendingRef.current = !crackMode && !reducedMotion()
+  }, [modelKey, crackMode])
 
   // Custom load editor popup — { node, x, y } screen position of the click
   // that opened it; cleared whenever custom-load mode is exited.
@@ -77,7 +107,7 @@ const MeshViewer = forwardRef(function MeshViewer({
         zoomRef.current = event.transform
         svgSel.select('.zoom-layer').attr('transform', event.transform)
       })
-    svgSel.call(zoomBehavior)
+    svgSel.call(zoomBehavior).on('dblclick.zoom', null)
     zoomBehaviorRef.current = zoomBehavior
     return () => svgSel.on('.zoom', null)
   }, [])
@@ -90,68 +120,50 @@ const MeshViewer = forwardRef(function MeshViewer({
   }
 
   // ── PNG export ──────────────────────────────────────────────────
-  const handleExport = () => {
+  const renderToCanvas = () => new Promise((resolve, reject) => {
+    settleRef.current?.()
     const svgEl = svgRef.current
-    if (!svgEl) return
-    const serializer = new XMLSerializer()
-    let svgStr = serializer.serializeToString(svgEl)
-    svgStr = svgStr.replace(/var\(--bg\)/g, '#0A0A0A')
     const W = svgEl.clientWidth  || 800
     const H = svgEl.clientHeight || 500
     const DPR = 2
+    const copy = svgEl.cloneNode(true)
+    copy.setAttribute('width', W)
+    copy.setAttribute('height', H)
+    copy.querySelectorAll('.hit-layer, .crack-hit-layer, .node-load-hit-layer').forEach((n) => n.remove())
     const canvas = document.createElement('canvas')
     canvas.width  = W * DPR
     canvas.height = H * DPR
     const ctx = canvas.getContext('2d')
-    ctx.fillStyle = '#0A0A0A'
+    ctx.fillStyle = PALETTES[theme].bg
     ctx.fillRect(0, 0, canvas.width, canvas.height)
-    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' })
+    const blob = new Blob([new XMLSerializer().serializeToString(copy)], { type: 'image/svg+xml;charset=utf-8' })
     const url  = URL.createObjectURL(blob)
     const img  = new Image()
     img.onload = () => {
       ctx.drawImage(img, 0, 0, W * DPR, H * DPR)
       URL.revokeObjectURL(url)
-      canvas.toBlob((pngBlob) => {
-        const a = document.createElement('a')
-        a.href = URL.createObjectURL(pngBlob)
-        a.download = `fem-${meshData?.problem_type ?? 'stress'}.png`
-        a.click()
-        setTimeout(() => URL.revokeObjectURL(a.href), 1500)
-      }, 'image/png')
+      resolve(canvas)
     }
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('The image couldn’t be created.')) }
     img.src = url
+  })
+
+  const handleExport = async () => {
+    const canvas = await renderToCanvas()
+    const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(pngBlob)
+    a.download = `fem-${meshData?.problem_type ?? 'stress'}.png`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500)
   }
 
   // ── PDF report export ────────────────────────────────────────────
   const handleExportReport = async () => {
     if (!meshData || !svgRef.current) return
 
-    // Capture SVG as PNG data URL (same technique as handleExport)
-    const svgEl = svgRef.current
-    const serializer = new XMLSerializer()
-    let svgStr = serializer.serializeToString(svgEl)
-    svgStr = svgStr.replace(/var\(--bg\)/g, '#0A0A0A')
-    const W = svgEl.clientWidth  || 800
-    const H = svgEl.clientHeight || 500
-    const DPR = 2
-    const offCanvas = document.createElement('canvas')
-    offCanvas.width  = W * DPR
-    offCanvas.height = H * DPR
-    const ctx = offCanvas.getContext('2d')
-    ctx.fillStyle = '#0A0A0A'
-    ctx.fillRect(0, 0, offCanvas.width, offCanvas.height)
-
-    const imgData = await new Promise((resolve) => {
-      const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' })
-      const url  = URL.createObjectURL(blob)
-      const img  = new Image()
-      img.onload = () => {
-        ctx.drawImage(img, 0, 0, W * DPR, H * DPR)
-        URL.revokeObjectURL(url)
-        resolve(offCanvas.toDataURL('image/png'))
-      }
-      img.src = url
-    })
+    const imgCanvas = await renderToCanvas()
+    const imgData   = imgCanvas.toDataURL('image/png')
 
     const { jsPDF } = await import('jspdf')
     const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
@@ -228,10 +240,10 @@ const MeshViewer = forwardRef(function MeshViewer({
     y += 7
 
     // ── Stress map image ──
-    const imgAspect = H / W
-    const imgW = CONTENT_W
-    const imgH = Math.min(imgW * imgAspect, 95)
-    doc.addImage(imgData, 'PNG', MARGIN, y, imgW, imgH)
+    const imgAspect = imgCanvas.height / imgCanvas.width
+    const imgH = Math.min(CONTENT_W * imgAspect, 95)
+    const imgW = imgH / imgAspect
+    doc.addImage(imgData, 'PNG', MARGIN + (CONTENT_W - imgW) / 2, y, imgW, imgH, undefined, 'FAST')
     y += imgH + 9
 
     doc.setDrawColor(210, 210, 210)
@@ -240,14 +252,7 @@ const MeshViewer = forwardRef(function MeshViewer({
     y += 7
 
     // ── Detect material ──
-    const materialLabel = (() => {
-      const E = params.E
-      if (Math.abs(E - 200e9) < 1e9)  return 'Steel'
-      if (Math.abs(E - 70e9)  < 1e9)  return 'Aluminum'
-      if (Math.abs(E - 30e9)  < 1e9)  return 'Concrete'
-      if (Math.abs(E - 116e9) < 1e9)  return 'Titanium'
-      return 'Custom'
-    })()
+    const materialLabel = matchMaterial(params)?.label ?? 'Custom'
 
     const probLabel    = PROBLEMS[meshData.problem_type]?.label ?? 'Custom Shape'
     const isCustomShape = meshData.problem_type === 'custom'
@@ -264,7 +269,7 @@ const MeshViewer = forwardRef(function MeshViewer({
       ['Problem Type',          probLabel],
       ['Material',              materialLabel],
       ["Young's Modulus (E)",   `${(params.E / 1e9).toFixed(1)} GPa`],
-      ['Poisson\'s Ratio (ν)',  params.nu.toFixed(2)],
+      ['Poisson\'s Ratio',  params.nu.toFixed(2)],
       ...(isCustomShape ? [
         ['Mesh', `${meshData.nodes.length} nodes · ${meshData.elements.length} elements`],
       ] : [
@@ -296,8 +301,7 @@ const MeshViewer = forwardRef(function MeshViewer({
     y += 10
 
     // ── Factor of safety (optional) ──
-    const yPa = yieldStrength && parseFloat(yieldStrength) > 0
-      ? parseFloat(yieldStrength) * 1e6 : null
+    const yPa = yieldPascals(yieldStrength)
     if (yPa) {
       const minFoS       = yPa / meshData.max_von_mises
       const failingCount = meshData.von_mises.filter((vm) => vm > yPa).length
@@ -339,15 +343,16 @@ const MeshViewer = forwardRef(function MeshViewer({
     if (!svgRef.current || !meshData) return
 
     const isNewSolve = newSolvePendingRef.current
-    newSolvePendingRef.current = false
+    const C = PALETTES[theme]
+    const uid = (name) => `${name}-${instanceId}`
 
     const M  = compact ? M_COMPACT : M_FULL
     const el = containerRef.current
     const W  = el.clientWidth  || 800
     const H  = el.clientHeight || 500
 
-    const drawW = W - M.left - M.right
-    const drawH = H - M.top  - M.bottom
+    const drawW = Math.max(60, W - M.left - M.right)
+    const drawH = Math.max(60, H - M.top  - M.bottom)
 
     const {
       nx, ny, nodes, elements, displacements,
@@ -359,15 +364,12 @@ const MeshViewer = forwardRef(function MeshViewer({
 
     const isCustom = problem_type === 'custom'
 
-    let originX = 0, originY = 0, geomW = params.width, geomH = params.height
-    if (isCustom) {
-      const xs = nodes.map((n) => n[0])
-      const ys = nodes.map((n) => n[1])
-      originX = Math.min(...xs)
-      originY = Math.min(...ys)
-      geomW = Math.max(...xs) - originX || 1
-      geomH = Math.max(...ys) - originY || 1
-    }
+    // Measured from the solved mesh, not the inputs, which may already have
+    // moved on while the next solve is running.
+    const [originX, maxX] = d3.extent(nodes, (n) => n[0])
+    const [originY, maxY] = d3.extent(nodes, (n) => n[1])
+    const geomW = maxX - originX || 1
+    const geomH = maxY - originY || 1
 
     const scX = drawW / geomW
     const scY = drawH / geomH
@@ -382,21 +384,18 @@ const MeshViewer = forwardRef(function MeshViewer({
     const polyPath = (pts) => `M${pts.map((p) => p.join(',')).join('L')}Z`
 
     const maxVM   = max_von_mises || 1
-    const yieldPa = (yieldStrength && parseFloat(yieldStrength) > 0)
-      ? parseFloat(yieldStrength) * 1e6 : null
-    // When a yield strength is set, anchor the color scale to it instead of
-    // re-normalizing to the current solve's own max — otherwise a uniform
-    // scaling of stress (load magnitude, etc.) always repaints the exact
-    // same colors since everything gets rescaled to fill 0..max again.
-    const colorDomainMax = yieldPa ? yieldPa * 1.15 : maxVM
+    const yieldPa = yieldPascals(yieldStrength)
+    // Scaling to yield keeps the same color for the same stress between
+    // solves; otherwise colors stretch to fill 0..max of the current one.
+    const colorDomainMax = yieldPa && scaleToYield ? yieldPa * 1.15 : maxVM
 
-    const useUndeformed = viewMode === 'undeformed' || viewMode === 'safety' || (viewMode === 'deformed' && showOriginal)
+    const useUndeformed = viewMode === 'undeformed' || viewMode === 'safety' ||
+      (viewMode === 'deformed' && showOriginal) || (crackMode && viewMode === 'stress')
     const colorScale    = d3.scaleSequential(stressInterp).domain([0, colorDomainMax]).clamp(true)
     const fosColorScale = d3.scaleSequential(fosInterp).domain([0, 4]).clamp(true)
 
     // Use smooth contours only for uniform rectangular meshes
-    const useContour = viewMode === 'stress' &&
-      ['cantilever', 'simply_supported', 'fixed_fixed'].includes(problem_type)
+    const useContour = viewMode === 'stress' && RECT_BEAMS.includes(problem_type)
 
     // ── Draw function (called each animation frame) ────────────────
     // waveT: 0..1 progress of the post-solve stress reveal sweep; 1 means
@@ -410,13 +409,17 @@ const MeshViewer = forwardRef(function MeshViewer({
 
       const svg = d3.select(svgRef.current)
       svg.selectAll('*').remove()
-      svg.attr('viewBox', `0 0 ${W} ${H}`)
+      svg.attr('viewBox', `0 0 ${W} ${H}`).attr('font-family', FONT)
+
+      // Screen position of the node closest to a point on the model
+      const nodeNear = (x, y) => pos[d3.leastIndex(nodes, (a, b) =>
+        Math.hypot(a[0] - x, a[1] - y) - Math.hypot(b[0] - x, b[1] - y))]
 
       const defs = svg.append('defs')
 
       // Colorbar gradient
       const grad = defs.append('linearGradient')
-        .attr('id', 'cb-grad')
+        .attr('id', uid('cb-grad'))
         .attr('x1', '0%').attr('x2', '0%')
         .attr('y1', '100%').attr('y2', '0%')
       d3.range(STRESS_COLORS.length).forEach((i) => {
@@ -431,8 +434,7 @@ const MeshViewer = forwardRef(function MeshViewer({
         .attr('markerWidth', 4).attr('markerHeight', 4)
         .attr('orient', 'auto')
         .append('path').attr('d', 'M0,-4L8,0L0,4Z').attr('fill', color)
-      mkr('arr-load', '#FFFFFF')
-      mkr('arr-react', '#A0A0A0')
+      mkr(uid('arr-load'), C.ink)
 
       // Small arrowhead for principal stress vectors
       defs.append('marker')
@@ -465,12 +467,11 @@ const MeshViewer = forwardRef(function MeshViewer({
       const tooltipHtml = (idx) => {
         const vm     = von_mises[idx]
         const strain = strain_mag ? strain_mag[idx] : null
-        const fos    = yieldPa ? yieldPa / vm : null
-        const fosColor = fos ? (fos < 1 ? '#f87171' : fos < 1.5 ? '#fbbf24' : '#34d399') : null
-        return `<b>Element #${idx}</b>` +
-          `<br/><b>σ<sub>vm</sub></b> = ${(vm / 1e6).toFixed(3)} MPa` +
-          (strain != null ? `<br/><b>ε</b> = ${strain.toExponential(3)}` : '') +
-          (fos ? `<br/>FoS = <b style="color:${fosColor}">${fos.toFixed(2)}</b>` : '')
+        const fos    = yieldPa && vm > 0 ? yieldPa / vm : null
+        const line = (name, value) => `<span>${name}</span><b>${value}</b>`
+        return line('Stress', fmtStress(vm)) +
+          (strain != null ? line('Strain', strain.toExponential(2)) : '') +
+          (fos ? line('Safety factor', fos >= 10 ? Math.round(fos).toLocaleString('en-US') : fos.toFixed(2)) : '')
       }
       const bindElementTooltip = (sel) => {
         sel
@@ -481,8 +482,8 @@ const MeshViewer = forwardRef(function MeshViewer({
           .on('mousemove', (event) => {
             const rect = containerRef.current.getBoundingClientRect()
             tip
-              .style('left', `${event.clientX - rect.left + 14}px`)
-              .style('top',  `${event.clientY - rect.top  - 34}px`)
+              .style('left', `${Math.min(event.clientX - rect.left + 14, rect.width - 180)}px`)
+              .style('top',  `${Math.max(8, event.clientY - rect.top - 76)}px`)
           })
           .on('mouseout', () => tip.style('opacity', 0))
       }
@@ -549,23 +550,18 @@ const MeshViewer = forwardRef(function MeshViewer({
           // No yield strength — draw gray mesh with prompt
           safeG.selectAll('path').data(elements).join('path')
             .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
-            .attr('fill', 'rgba(55,55,55,0.9)')
-            .attr('stroke', 'rgba(255,255,255,0.12)').attr('stroke-width', 0.5)
-          g.append('text')
-            .attr('x', ox + bW / 2).attr('y', oy + bH / 2 - 8)
-            .attr('text-anchor', 'middle').attr('fill', '#606060')
-            .attr('font-size', 13).attr('font-weight', 500)
-            .text('Enter a yield strength in the Factor of Safety panel')
-          g.append('text')
-            .attr('x', ox + bW / 2).attr('y', oy + bH / 2 + 11)
-            .attr('text-anchor', 'middle').attr('fill', '#606060')
-            .attr('font-size', 13)
-            .text('to view the safety map')
+            .attr('fill', C.muted)
+            .attr('stroke', C.hairline).attr('stroke-width', 0.5)
+          gFixed.append('text')
+            .attr('x', drawW / 2).attr('y', -28)
+            .attr('text-anchor', 'middle').attr('fill', C.ink2).attr('font-size', 13)
+            .text('Enter a yield strength to see where this part is safe')
         } else {
-          safeG.selectAll('path').data(elements).join('path')
+          const safeSel = safeG.selectAll('path').data(elements).join('path')
             .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
             .attr('fill', (_, i) => fosColorScale((von_mises[i] > 0 ? yieldPa / von_mises[i] : 4)))
             .attr('stroke', 'rgba(0,0,0,0.12)').attr('stroke-width', 0.3)
+          bindElementTooltip(safeSel)
         }
 
       /* ── Stress rendering ── */
@@ -581,15 +577,23 @@ const MeshViewer = forwardRef(function MeshViewer({
         const contourGen = d3.contours().size([gridW, gridH]).thresholds(thresholds).smooth(true)
         const contours   = contourGen(grid)
 
+        // d3 samples sit at cell centers, half a cell in from the grid edge.
+        // Undo that offset, then follow the deformed node positions.
         const transform = d3.geoTransform({
-          point(gx, gy) { this.stream.point(ox + (gx / nx) * bW, oy + (gy / ny) * bH) },
+          point(gx, gy) {
+            const u  = Math.max(0, Math.min(nx, gx - 0.5))
+            const v  = ny - Math.max(0, Math.min(ny, gy - 0.5))
+            const i  = Math.min(nx - 1, Math.floor(u)), j = Math.min(ny - 1, Math.floor(v))
+            const fu = u - i, fv = v - j
+            const at = (di, dj, k) => pos[(j + dj) * gridW + i + di][k]
+            const mix = (k) => (1 - fv) * ((1 - fu) * at(0, 0, k) + fu * at(1, 0, k)) +
+              fv * ((1 - fu) * at(0, 1, k) + fu * at(1, 1, k))
+            this.stream.point(mix(0), mix(1))
+          },
         })
         const pathFn = d3.geoPath().projection(transform)
 
-        defs.append('clipPath').attr('id', 'beam-clip')
-          .append('rect').attr('x', ox).attr('y', oy).attr('width', bW).attr('height', bH)
-
-        const cg = g.append('g').attr('clip-path', 'url(#beam-clip)')
+        const cg = g.append('g')
         if (waveMaskId) cg.attr('mask', `url(#${waveMaskId})`)
         contours.forEach((c) => {
           cg.append('path').attr('d', pathFn(c))
@@ -597,16 +601,16 @@ const MeshViewer = forwardRef(function MeshViewer({
         })
 
         g.append('g').selectAll('path').data(elements).join('path')
-          .attr('d', (elem) => polyPath(elem.map((n) => [toX(nodes[n][0]), toY(nodes[n][1])])))
+          .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
           .attr('fill', 'none')
-          .attr('stroke', 'rgba(255,255,255,0.07)')
+          .attr('stroke', 'rgba(0,0,0,0.08)')
           .attr('stroke-width', 0.5)
 
         if (yieldPa) {
           const fosG = g.append('g').attr('class', 'fos-overlay')
           elements.forEach((elem, i) => {
             if (von_mises[i] <= yieldPa) return
-            const pts = elem.map((n) => [toX(nodes[n][0]), toY(nodes[n][1])])
+            const pts = elem.map((n) => pos[n])
             fosG.append('path')
               .attr('d', polyPath(pts))
               .attr('class', 'fos-fail-elem')
@@ -621,7 +625,7 @@ const MeshViewer = forwardRef(function MeshViewer({
         // element-level hover needs a dedicated transparent overlay.
         const hitSel = g.append('g').attr('class', 'hit-layer')
           .selectAll('path').data(elements).join('path')
-          .attr('d', (elem) => polyPath(elem.map((n) => [toX(nodes[n][0]), toY(nodes[n][1])])))
+          .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
           .attr('fill', 'transparent')
           .attr('stroke', 'none')
         bindElementTooltip(hitSel)
@@ -634,7 +638,7 @@ const MeshViewer = forwardRef(function MeshViewer({
           g.append('g').selectAll('path').data(elements).join('path')
             .attr('d', (elem) => polyPath(elem.map((n) => [toX(nodes[n][0]), toY(nodes[n][1])])))
             .attr('fill', 'none')
-            .attr('stroke', 'rgba(255,255,255,0.25)')
+            .attr('stroke', C.ghost)
             .attr('stroke-width', 0.8)
             .attr('stroke-dasharray', '3 2')
         }
@@ -644,11 +648,11 @@ const MeshViewer = forwardRef(function MeshViewer({
         const elemSel = elemGroup.selectAll('path').data(elements).join('path')
           .attr('d', (elem) => polyPath(elem.map((n) => pos[n])))
           .attr('fill', (elem, i) => {
-            if (!showStress) return 'rgba(26,26,26,0.9)'
+            if (!showStress) return C.meshFill
             const avg = elem.reduce((s, n) => s + (node_vm[n] ?? 0), 0) / elem.length
             return colorScale(avg)
           })
-          .attr('stroke', showStress ? 'rgba(0,0,0,0.15)' : 'rgba(255,255,255,0.3)')
+          .attr('stroke', showStress ? 'rgba(0,0,0,0.15)' : C.meshStroke)
           .attr('stroke-width', showStress ? 0.3 : 0.7)
           .attr('opacity', useUndeformed && viewMode !== 'deformed' ? 0.85 : 1)
 
@@ -675,9 +679,9 @@ const MeshViewer = forwardRef(function MeshViewer({
         elements.forEach((elem, i) => {
           if (!crackFailedElems.has(i)) return
           failG.append('path')
-            .attr('d', polyPath(elem.map((n) => [toX(nodes[n][0]), toY(nodes[n][1])])))
-            .attr('fill', '#160000')
-            .attr('stroke', '#3d0000')
+            .attr('d', polyPath(elem.map((n) => pos[n])))
+            .attr('fill', C.failed)
+            .attr('stroke', C.failed)
             .attr('stroke-width', 0.8)
         })
       }
@@ -685,8 +689,8 @@ const MeshViewer = forwardRef(function MeshViewer({
       /* ── Crack notch symbol ── */
       if (crackElemIdx !== null && crackElemIdx !== undefined && crackElemIdx >= 0 && crackElemIdx < elements.length) {
         const cElem = elements[crackElemIdx]
-        const cx = cElem.reduce((s, n) => s + toX(nodes[n][0]), 0) / cElem.length
-        const cy = cElem.reduce((s, n) => s + toY(nodes[n][1]), 0) / cElem.length
+        const cx = cElem.reduce((s, n) => s + pos[n][0], 0) / cElem.length
+        const cy = cElem.reduce((s, n) => s + pos[n][1], 0) / cElem.length
         const ns = Math.max(8, Math.sqrt((bW * bH) / Math.max(elements.length, 1)) * 0.55)
         const notchPath = `M${cx - ns / 2},${cy - ns / 2}L${cx},${cy + ns / 2}L${cx + ns / 2},${cy - ns / 2}`
         const notchG = g.append('g').attr('class', 'crack-notch')
@@ -701,108 +705,74 @@ const MeshViewer = forwardRef(function MeshViewer({
       }
 
       /* ── Hole outline ── */
-      if ((problem_type === 'plate_hole' || problem_type === 'beam_hole') && hole) {
+      if (hole && useUndeformed) {
         g.append('circle')
           .attr('cx', toX(hole.cx)).attr('cy', toY(hole.cy)).attr('r', hole.r * sc)
-          .attr('fill', 'var(--bg)')
-          .attr('stroke', 'rgba(255,255,255,0.25)').attr('stroke-width', 1.5)
+          .attr('fill', C.bg)
+          .attr('stroke', C.hairline).attr('stroke-width', 1.5)
       }
 
       /* ── Boundary conditions ── */
       const bcG = g.append('g').attr('class', 'bc')
 
-      const drawClamped = (nodeList, side) => {
-        const dir = side === 'left' ? -1 : 1
-        nodeList.forEach((ni) => {
-          const [sx, sy_] = [toX(nodes[ni][0]), toY(nodes[ni][1])]
-          bcG.append('polygon')
-            .attr('points', `${sx},${sy_} ${sx + dir * 13},${sy_ - 6} ${sx + dir * 13},${sy_ + 6}`)
-            .attr('fill', '#FFFFFF').attr('stroke', '#A0A0A0').attr('stroke-width', 0.8)
-        })
-        const lineX = side === 'left' ? ox - 13 : ox + bW + 13
-        bcG.append('line')
-          .attr('x1', lineX).attr('y1', oy - 4)
-          .attr('x2', lineX).attr('y2', oy + bH + 4)
-          .attr('stroke', '#A0A0A0').attr('stroke-width', 2)
-        for (let k = 0; k <= 5; k++) {
-          const yy = oy + (k / 5) * bH
+      // A wall is a line with hatching on the side facing away from the part.
+      const drawWall = (x1, y1, x2, y2, nxDir, nyDir) => {
+        const len = Math.hypot(x2 - x1, y2 - y1)
+        const tx = (x2 - x1) / len, ty = (y2 - y1) / len
+        const n = Math.max(3, Math.round(len / 11))
+        for (let k = 0; k < n; k++) {
+          const a = (k + 0.9) * (len / n)
           bcG.append('line')
-            .attr('x1', lineX).attr('y1', yy)
-            .attr('x2', lineX + dir * (-10)).attr('y2', yy + 8)
-            .attr('stroke', '#A0A0A0').attr('stroke-width', 1)
+            .attr('x1', x1 + tx * a).attr('y1', y1 + ty * a)
+            .attr('x2', x1 + tx * (a - 8) + nxDir * 9).attr('y2', y1 + ty * (a - 8) + nyDir * 9)
+            .attr('stroke', C.ink2).attr('stroke-width', 1)
         }
-      }
-
-      // Horizontal clamped wall along the top edge of a partial span
-      const drawClampedTop = (xFrom, xTo) => {
-        const lineY = oy - 13
-        const fixedNodes = nodes.map((_, i) => i).filter(
-          (i) => Math.abs(nodes[i][1] - params.height) < 1e-9 && nodes[i][0] <= xTo + 1e-9
-        )
-        fixedNodes.forEach((ni) => {
-          const sx = toX(nodes[ni][0])
-          // Triangle pointing upward (away from material — above the top edge)
-          bcG.append('polygon')
-            .attr('points', `${sx},${oy} ${sx - 6},${lineY} ${sx + 6},${lineY}`)
-            .attr('fill', '#FFFFFF').attr('stroke', '#A0A0A0').attr('stroke-width', 0.8)
-        })
         bcG.append('line')
-          .attr('x1', toX(xFrom)).attr('y1', lineY)
-          .attr('x2', toX(xTo)).attr('y2', lineY)
-          .attr('stroke', '#A0A0A0').attr('stroke-width', 2)
-        const nHatch = Math.max(3, Math.round((xTo - xFrom) * sc / 12))
-        for (let k = 0; k <= nHatch; k++) {
-          const xx = toX(xFrom + k * (xTo - xFrom) / nHatch)
-          bcG.append('line')
-            .attr('x1', xx).attr('y1', lineY)
-            .attr('x2', xx - 8).attr('y2', lineY - 8)
-            .attr('stroke', '#A0A0A0').attr('stroke-width', 1)
-        }
+          .attr('x1', x1).attr('y1', y1).attr('x2', x2).attr('y2', y2)
+          .attr('stroke', C.ink).attr('stroke-width', 2.5).attr('stroke-linecap', 'round')
       }
+      const leftWall  = () => drawWall(ox - 2, oy, ox - 2, oy + bH, -1, 0)
+      const rightWall = () => drawWall(ox + bW + 2, oy, ox + bW + 2, oy + bH, 1, 0)
 
       const drawPin = (nx_, ny_) => {
         const sx = toX(nx_), sy_ = toY(ny_)
         bcG.append('polygon')
           .attr('points', `${sx},${sy_} ${sx - 9},${sy_ + 14} ${sx + 9},${sy_ + 14}`)
-          .attr('fill', '#FFFFFF').attr('stroke', '#A0A0A0').attr('stroke-width', 0.8)
+          .attr('fill', C.ink).attr('stroke', C.ink).attr('stroke-width', 0.8)
         bcG.append('line')
           .attr('x1', sx - 12).attr('y1', sy_ + 15)
           .attr('x2', sx + 12).attr('y2', sy_ + 15)
-          .attr('stroke', '#A0A0A0').attr('stroke-width', 2)
+          .attr('stroke', C.ink).attr('stroke-width', 2)
       }
 
       const drawRoller = (nx_, ny_) => {
         const sx = toX(nx_), sy_ = toY(ny_)
         bcG.append('polygon')
           .attr('points', `${sx},${sy_} ${sx - 9},${sy_ + 12} ${sx + 9},${sy_ + 12}`)
-          .attr('fill', 'none').attr('stroke', '#FFFFFF').attr('stroke-width', 1.5)
-        bcG.append('circle').attr('cx', sx - 5).attr('cy', sy_ + 16).attr('r', 3).attr('fill', '#FFFFFF')
-        bcG.append('circle').attr('cx', sx + 5).attr('cy', sy_ + 16).attr('r', 3).attr('fill', '#FFFFFF')
+          .attr('fill', C.bg).attr('stroke', C.ink).attr('stroke-width', 1.5)
+        bcG.append('circle').attr('cx', sx - 5).attr('cy', sy_ + 16).attr('r', 3).attr('fill', C.ink)
+        bcG.append('circle').attr('cx', sx + 5).attr('cy', sy_ + 16).attr('r', 3).attr('fill', C.ink)
       }
 
-      if (problem_type === 'cantilever' || problem_type === 'beam_hole') {
-        drawClamped(nodes.map((_, i) => i).filter((i) => nodes[i][0] < 1e-10), 'left')
+      if (['cantilever', 'beam_hole', 'plate_hole'].includes(problem_type)) {
+        leftWall()
       } else if (problem_type === 'simply_supported') {
-        drawPin(0, 0); drawRoller(params.width, 0)
+        drawPin(0, 0); drawRoller(geomW, 0)
       } else if (problem_type === 'fixed_fixed') {
-        drawClamped(nodes.map((_, i) => i).filter((i) => nodes[i][0] < 1e-10), 'left')
-        drawClamped(nodes.map((_, i) => i).filter((i) => Math.abs(nodes[i][0] - params.width) < 1e-10), 'right')
-      } else if (problem_type === 'plate_hole') {
-        drawClamped(nodes.map((_, i) => i).filter((i) => nodes[i][0] < 1e-10), 'left')
+        leftWall(); rightWall()
       } else if (problem_type === 'l_bracket') {
-        const legW = params.width * L_BRACKET_LEG_FRAC
-        drawClampedTop(0, legW)
+        drawWall(ox, oy - 2, toX(geomW * L_BRACKET_LEG_FRAC), oy - 2, 0, -1)
       } else if (problem_type === 't_beam') {
-        const webX1 = params.width * (0.5 - T_BEAM_WEB_FRAC / 2)
-        const webX2 = params.width * (0.5 + T_BEAM_WEB_FRAC / 2)
+        const webX1 = geomW * (0.5 - T_BEAM_WEB_FRAC / 2)
+        const webX2 = geomW * (0.5 + T_BEAM_WEB_FRAC / 2)
         drawPin(webX1, 0)
         drawRoller(webX2, 0)
       } else if (isCustom) {
         (fixed_nodes || []).forEach((ni) => {
           const [sx, sy_] = [toX(nodes[ni][0]), toY(nodes[ni][1])]
           bcG.append('rect')
-            .attr('x', sx - 5).attr('y', sy_ - 5).attr('width', 10).attr('height', 10)
-            .attr('fill', '#FFFFFF').attr('stroke', '#A0A0A0').attr('stroke-width', 1)
+            .attr('x', sx - 3.5).attr('y', sy_ - 3.5).attr('width', 7).attr('height', 7)
+            .attr('fill', C.ink).attr('stroke', C.ink).attr('stroke-width', 1)
             .attr('transform', `rotate(45,${sx},${sy_})`)
         })
       }
@@ -813,12 +783,12 @@ const MeshViewer = forwardRef(function MeshViewer({
       const drawArrow = (x1, y1, x2, y2, label) => {
         loadG.append('line')
           .attr('x1', x1).attr('y1', y1).attr('x2', x2).attr('y2', y2)
-          .attr('stroke', '#FFFFFF').attr('stroke-width', 2.5)
-          .attr('marker-end', 'url(#arr-load)')
+          .attr('stroke', C.ink).attr('stroke-width', 2.2)
+          .attr('marker-end', `url(#${uid('arr-load')})`)
         if (label) {
           loadG.append('text')
             .attr('x', x1).attr('y', y1 - 6)
-            .attr('fill', '#FFFFFF').attr('font-size', 11).attr('font-weight', 600)
+            .attr('fill', C.ink).attr('font-size', 12).attr('font-weight', 600)
             .attr('text-anchor', 'middle')
             .text(label)
         }
@@ -833,113 +803,79 @@ const MeshViewer = forwardRef(function MeshViewer({
       const drawCustomLoadArrow = (nodeIdx, fx, fy) => {
         const mag = Math.hypot(fx, fy)
         if (mag < 1e-9 || nodeIdx < 0 || nodeIdx >= nodes.length) return
-        const [px, py] = useUndeformed ? [toX(nodes[nodeIdx][0]), toY(nodes[nodeIdx][1])] : pos[nodeIdx]
+        const [px, py] = pos[nodeIdx]
         const dirX = fx / mag, dirY = -fy / mag
         drawArrow(
           px - dirX * arrowLen, py - dirY * arrowLen,
           px - dirX * 3,        py - dirY * 3,
-          `${(mag / 1000).toFixed(2)} kN`,
+          fmtForce(mag),
         )
       }
 
-      const drawUDL = (leftFemX, rightFemX, topFemY, labelText) => {
-        const topY  = toY(topFemY)
-        const barY  = topY - arrowLen
-        const leftX = toX(leftFemX)
-        const riteX = toX(rightFemX)
-        loadG.append('line')
-          .attr('x1', leftX).attr('y1', barY)
-          .attr('x2', riteX).attr('y2', barY)
-          .attr('stroke', '#FFFFFF').attr('stroke-width', 1.8)
-        const nArrows = Math.min(10, Math.max(4, Math.round((riteX - leftX) / 60)))
-        for (let k = 0; k <= nArrows; k++) {
-          const ax = leftX + (k / nArrows) * (riteX - leftX)
-          loadG.append('line')
-            .attr('x1', ax).attr('y1', barY).attr('x2', ax).attr('y2', topY - 3)
-            .attr('stroke', '#FFFFFF').attr('stroke-width', 1.8)
-            .attr('marker-end', 'url(#arr-load)')
-        }
-        loadG.append('text')
-          .attr('x', (leftX + riteX) / 2).attr('y', barY - 7)
-          .attr('fill', '#FFFFFF').attr('font-size', 11).attr('font-weight', 600)
-          .attr('text-anchor', 'middle')
-          .text(labelText)
+      const label = (x, y, text, anchor = 'middle') => loadG.append('text')
+        .attr('x', x).attr('y', y).attr('text-anchor', anchor)
+        .attr('fill', C.ink).attr('font-size', 12).attr('font-weight', 600)
+        .attr('stroke', C.bg).attr('stroke-width', 3).attr('paint-order', 'stroke')
+        .text(text)
+
+      const up = params.load > 0
+
+      // Vertical load at one spot; the arrow always ends on the part.
+      const drawVertical = ([x, y], text) => {
+        const from = up ? y + arrowLen : y - arrowLen
+        drawArrow(x, from, x, up ? y + 3 : y - 3)
+        if (text) label(x, up ? from + 15 : from - 7, text)
       }
+
+      // Evenly spread load along the top edge, following the bent shape
+      const drawSpread = (text) => {
+        const count = Math.min(10, Math.max(4, Math.round(bW / 60)))
+        const tips = d3.range(count + 1).map((k) => nodeNear((k / count) * geomW, geomH))
+        loadG.append('path')
+          .attr('d', d3.line()(tips.map(([x, y]) => [x, y - arrowLen])))
+          .attr('fill', 'none').attr('stroke', C.ink).attr('stroke-width', 1.8)
+        tips.forEach(([x, y]) => (up
+          ? drawArrow(x, y - 3, x, y - arrowLen + 2)
+          : drawArrow(x, y - arrowLen, x, y - 3)))
+        const [mx, my] = tips[Math.floor(count / 2)]
+        label(mx, my - arrowLen - 8, text)
+      }
+
+      const total  = fmtForce(params.load)
+      const spread = `${total} spread evenly`
 
       if (loadType === 'custom') {
         (customLoads || []).forEach((l) => drawCustomLoadArrow(l.node, l.fx, l.fy))
 
-      } else if (isRectDistributed) {
-        drawUDL(0, params.width, params.height,
-          `w = ${(params.load / params.width / 1000).toFixed(2)} kN/m`)
-
-      } else if (problem_type === 't_beam') {
-        drawUDL(0, params.width, params.height,
-          `w = ${(params.load / params.width / 1000).toFixed(2)} kN/m`)
+      } else if (isRectDistributed || problem_type === 't_beam') {
+        drawSpread(spread)
 
       } else if (problem_type === 'cantilever' || problem_type === 'beam_hole') {
-        const right = nodes.map((n, i) => [i, n]).filter(([, n]) => Math.abs(n[0] - params.width) < 1e-10)
-        const mid   = right.reduce((b, c) => Math.abs(c[1][1] - params.height / 2) < Math.abs(b[1][1] - params.height / 2) ? c : b)
-        const [ax, ay] = useUndeformed ? [toX(mid[1][0]), toY(mid[1][1])] : pos[mid[0]]
-        const dy = params.load < 0 ? arrowLen : -arrowLen
-        drawArrow(ax, ay - dy, ax, ay - (params.load < 0 ? 3 : -3), `${(params.load / 1000).toFixed(1)} kN`)
+        drawVertical(nodeNear(geomW, geomH / 2), total)
 
       } else if (problem_type === 'simply_supported') {
-        const top = nodes.map((n, i) => [i, n]).filter(([, n]) => Math.abs(n[1] - params.height) < 1e-10)
-        const mid = top.reduce((b, c) => Math.abs(c[1][0] - params.width / 2) < Math.abs(b[1][0] - params.width / 2) ? c : b)
-        const [ax, ay] = useUndeformed ? [toX(mid[1][0]), toY(mid[1][1])] : pos[mid[0]]
-        const dy = params.load < 0 ? arrowLen : -arrowLen
-        drawArrow(ax, ay - dy, ax, ay - (params.load < 0 ? 3 : -3), `${(params.load / 1000).toFixed(1)} kN`)
+        drawVertical(nodeNear(geomW / 2, geomH), total)
 
       } else if (problem_type === 'fixed_fixed') {
-        const midX = params.width / 2, midY = params.height / 2
-        const mid  = nodes.map((n, i) => [i, n]).reduce((b, c) =>
-          Math.hypot(c[1][0] - midX, c[1][1] - midY) < Math.hypot(b[1][0] - midX, b[1][1] - midY) ? c : b)
-        const [ax, ay] = useUndeformed ? [toX(mid[1][0]), toY(mid[1][1])] : pos[mid[0]]
-        const dy = params.load < 0 ? arrowLen : -arrowLen
-        drawArrow(ax, ay - dy, ax, ay - (params.load < 0 ? 3 : -3), `${(params.load / 1000).toFixed(1)} kN`)
+        drawVertical(nodeNear(geomW / 2, geomH / 2), total)
 
       } else if (problem_type === 'plate_hole') {
-        const right = nodes.map((n, i) => [i, n]).filter(([, n]) => Math.abs(n[0] - params.width) < 1e-10)
-        const ystep = Math.max(1, Math.floor(right.length / 4))
-        right.filter((_, i) => i % ystep === 0).slice(0, 5).forEach(([ni, n]) => {
-          const ax = useUndeformed ? toX(n[0]) : pos[ni][0]
-          const ay = useUndeformed ? toY(n[1]) : pos[ni][1]
-          loadG.append('line')
-            .attr('x1', ax).attr('y1', ay).attr('x2', ax + arrowLen).attr('y2', ay)
-            .attr('stroke', '#FFFFFF').attr('stroke-width', 2.5)
-            .attr('marker-end', 'url(#arr-load)')
+        d3.range(5).forEach((k) => {
+          const [x, y] = nodeNear(geomW, (k / 4) * geomH)
+          drawArrow(x + 2, y, x + arrowLen, y)
         })
-        loadG.append('text')
-          .attr('x', toX(params.width) + arrowLen + 8).attr('y', toY(params.height / 2))
-          .attr('fill', '#FFFFFF').attr('font-size', 11).attr('font-weight', 600)
-          .text(`${(params.load / 1000).toFixed(0)} kN`)
+        const [x, y] = nodeNear(geomW, geomH)
+        label(x + arrowLen / 2, y - 14, total)
 
       } else if (problem_type === 'l_bracket') {
-        const legH = params.height * L_BRACKET_LEG_FRAC
-        const ax   = toX(params.width)
-        const ay   = toY(legH / 2)
-        const dy   = params.load < 0 ? arrowLen : -arrowLen
-        drawArrow(ax, ay - dy, ax, ay - (params.load < 0 ? 3 : -3), `${(params.load / 1000).toFixed(1)} kN`)
+        drawVertical(nodeNear(geomW, (geomH * L_BRACKET_LEG_FRAC) / 2), total)
 
       } else if (isCustom) {
         const loadNodes = load_nodes || []
-        const dy = params.load < 0 ? arrowLen : -arrowLen
-        loadNodes.forEach((ni) => {
-          const [ax, ay] = useUndeformed ? [toX(nodes[ni][0]), toY(nodes[ni][1])] : pos[ni]
-          loadG.append('line')
-            .attr('x1', ax).attr('y1', ay - dy).attr('x2', ax).attr('y2', ay - (params.load < 0 ? 3 : -3))
-            .attr('stroke', '#FFFFFF').attr('stroke-width', 2)
-            .attr('marker-end', 'url(#arr-load)')
-        })
+        loadNodes.forEach((ni) => drawVertical(pos[ni]))
         if (loadNodes.length) {
-          const mid = loadNodes[Math.floor(loadNodes.length / 2)]
-          const [ax, ay] = useUndeformed ? [toX(nodes[mid][0]), toY(nodes[mid][1])] : pos[mid]
-          loadG.append('text')
-            .attr('x', ax).attr('y', ay - dy - 6)
-            .attr('fill', '#FFFFFF').attr('font-size', 11).attr('font-weight', 600)
-            .attr('text-anchor', 'middle')
-            .text(`${(params.load / 1000).toFixed(1)} kN total`)
+          const [x, y] = d3.least(loadNodes.map((ni) => pos[ni]), (p) => (up ? -p[1] : p[1]))
+          label(x, up ? y + arrowLen + 15 : y - arrowLen - 7, total)
         }
       }
 
@@ -958,7 +894,7 @@ const MeshViewer = forwardRef(function MeshViewer({
             const screenX = event.clientX - rect.left
             const screenY = event.clientY - rect.top
             if (!(customLoads || []).some((l) => l.node === i)) {
-              setCustomLoads([...(customLoads || []), { node: i, fx: 0, fy: -1000 }])
+              setCustomLoads([...(customLoads || []), { node: i, fx: 0, fy: -10000 }])
             }
             setEditingLoad({ node: i, x: screenX, y: screenY })
           })
@@ -968,7 +904,7 @@ const MeshViewer = forwardRef(function MeshViewer({
       if (crackPlacementActive && typeof onCrackPlace === 'function') {
         const crackHitG = g.append('g').attr('class', 'crack-hit-layer')
         crackHitG.selectAll('path').data(elements.map((_, i) => i)).join('path')
-          .attr('d', (i) => polyPath(elements[i].map((n) => [toX(nodes[n][0]), toY(nodes[n][1])])))
+          .attr('d', (i) => polyPath(elements[i].map((n) => pos[n])))
           .attr('fill', 'transparent')
           .attr('stroke', 'rgba(255,90,90,0.22)')
           .attr('stroke-width', 0.8)
@@ -983,155 +919,89 @@ const MeshViewer = forwardRef(function MeshViewer({
       }
 
       /* ── Annotation callouts ── */
-      if (!compact && viewMode !== 'undeformed' && !showOriginal) {
+      if (showPeaks && !compact && max_displacement > 0 && ['stress', 'deformed'].includes(viewMode) && !showOriginal) {
         const annotG = g.append('g').attr('class', 'annotations')
+        const placed = []
 
-        const drawCallout = (nodeIdx, label, value, opts = {}) => {
+        // Bubbles sit in the margin above or below the part, never on it.
+        const drawCallout = (nodeIdx, name, value, shift) => {
           if (nodeIdx < 0 || nodeIdx >= nodes.length) return
           const [px, py] = pos[nodeIdx]
-          const { color = '#FFFFFF', offsetX = 30, offsetY = -85 } = opts
-          const pad = 5
-          const textLines = [label, value]
-          const boxW = Math.max(...textLines.map((t) => t.length)) * 6.5 + pad * 2 + 2
-          const boxH = textLines.length * 14 + pad * 2
-          const bx   = px + offsetX
-          const by   = py + offsetY
-
-          let adjX = offsetX
-          if (offsetX >= 0 && bx + boxW > drawW - 8) adjX = -boxW - Math.abs(offsetX)
-          if (px + adjX < 4) adjX = 4 - px
-
-          const tbx     = px + adjX
-          const leaderX = adjX < 0 ? tbx + boxW : tbx
+          const boxW = Math.max(name.length * 6.3, value.length * 7.8) + 22
+          const boxH = 40
+          const above = py < oy + bH / 2
+          const ys = pos.map((p) => p[1])
+          const by = above
+            ? Math.max(8 - M.top, Math.min(...ys) - boxH - 50)
+            : Math.min(drawH + M.bottom - boxH - 28, Math.max(...ys) + 30)
+          const minX = 8 - M.left, maxX = drawW - boxW + 16
+          let bx = Math.max(minX, Math.min(maxX, px + shift - boxW / 2))
+          const clash = placed.find((b) => b.above === above && Math.abs(b.bx - bx) < Math.max(b.boxW, boxW) + 8)
+          if (clash) bx = clash.bx - boxW - 8 >= minX ? clash.bx - boxW - 8 : clash.bx + clash.boxW + 8
+          placed.push({ bx, boxW, above })
 
           annotG.append('line')
             .attr('x1', px).attr('y1', py)
-            .attr('x2', leaderX).attr('y2', by + boxH / 2)
-            .attr('stroke', color).attr('stroke-width', 1)
-            .attr('stroke-dasharray', '4 2').attr('opacity', 0.8)
-
+            .attr('x2', Math.max(bx + 12, Math.min(bx + boxW - 12, px))).attr('y2', above ? by + boxH : by)
+            .attr('stroke', C.ink).attr('stroke-width', 1)
           annotG.append('rect')
-            .attr('x', tbx).attr('y', by).attr('width', boxW).attr('height', boxH)
-            .attr('rx', 4).attr('fill', 'rgba(17,17,17,0.85)')
-            .attr('stroke', color).attr('stroke-width', 1.2)
-
-          textLines.forEach((line, k) => {
-            annotG.append('text')
-              .attr('x', tbx + pad + 1).attr('y', by + pad + 11 + k * 14)
-              .attr('fill', k === 0 ? color : '#E5E5E5')
-              .attr('font-size', k === 0 ? 10 : 10.5)
-              .attr('font-weight', k === 0 ? 700 : 400)
-              .attr('font-family', 'monospace')
-              .text(line)
-          })
-
+            .attr('x', bx).attr('y', by).attr('width', boxW).attr('height', boxH).attr('rx', 9)
+            .attr('fill', C.bubble).attr('stroke', C.bubbleStroke)
+          annotG.append('text').attr('x', bx + 11).attr('y', by + 16)
+            .attr('fill', C.ink2).attr('font-size', 11).text(name)
+          annotG.append('text').attr('x', bx + 11).attr('y', by + 32)
+            .attr('fill', C.ink).attr('font-size', 13).attr('font-weight', 600).text(value)
           annotG.append('circle').attr('cx', px).attr('cy', py).attr('r', 4.5)
-            .attr('fill', 'none').attr('stroke', color).attr('stroke-width', 1.8)
-          annotG.append('circle').attr('cx', px).attr('cy', py).attr('r', 1.5).attr('fill', color)
+            .attr('fill', '#ffffff').attr('stroke', '#1d1d1f').attr('stroke-width', 2)
         }
 
-        drawCallout(max_disp_node_idx, 'max |U|',
-          `${(max_displacement * 1000).toExponential(3)} mm`,
-          { color: '#FFFFFF', offsetX: 60, offsetY: -85 })
-
-        drawCallout(max_vm_node_idx, 'max σ_vm',
-          `${(max_von_mises / 1e6).toFixed(3)} MPa`,
-          { color: '#CCCCCC', offsetX: -60, offsetY: -85 })
+        drawCallout(max_disp_node_idx, 'Moves most', fmtDisp(max_displacement), 70)
+        drawCallout(max_vm_node_idx, 'Peak stress', fmtStress(max_von_mises), -70)
       }
 
       /* ── Colorbar ── */
-      if (viewMode !== 'undeformed') {
-        const cbX = drawW + (compact ? 22 : 36)
-        const cbH = bH
-        const cbW = compact ? 12 : 16
-        const cardPad   = compact ? 8 : 12
-        const cardRight = compact ? 58 : 86
+      if (viewMode !== 'undeformed' && (viewMode !== 'safety' || yieldPa)) {
+        const safety = viewMode === 'safety'
+        const cbW = 10
+        const cbH = Math.min(drawH, compact ? 160 : 240)
+        const cbX = drawW + M.right - (compact ? 50 : 66)
+        const cbY = (drawH - cbH) / 2
+        const top = safety ? 4 : colorDomainMax
+        const cbScale = d3.scaleLinear().domain([0, top]).range([cbY + cbH, cbY])
+        const unit = top >= 1e6 ? ['MPa', 1e6] : ['kPa', 1e3]
+        const tick = safety
+          ? (v) => (v === 4 ? '4+' : String(v))
+          : (v) => Number((v / unit[1]).toPrecision(3)).toLocaleString('en-US')
 
+        gFixed.append('text')
+          .attr('x', cbX).attr('y', cbY - 14)
+          .attr('fill', C.ink2).attr('font-size', 11)
+          .text(safety ? 'Safety' : unit[0])
         gFixed.append('rect')
-          .attr('x', cbX - cardPad).attr('y', oy - cardPad)
-          .attr('width', cbW + cardPad + cardRight).attr('height', cbH + cardPad * 2)
-          .attr('rx', 14)
-          .attr('fill', 'rgba(17,17,17,0.55)')
-          .attr('stroke', 'rgba(255,255,255,0.18)').attr('stroke-width', 1)
-          .style('filter', 'drop-shadow(0 0 14px rgba(255,255,255,0.10))')
+          .attr('x', cbX).attr('y', cbY).attr('width', cbW).attr('height', cbH).attr('rx', cbW / 2)
+          .attr('fill', `url(#${uid(safety ? 'fos-grad' : 'cb-grad')})`)
+        d3.range(5).map((i) => (i / 4) * top).forEach((v) => {
+          gFixed.append('text')
+            .attr('x', cbX + cbW + 8).attr('y', cbScale(v) + 4)
+            .attr('fill', C.ink2).attr('font-size', 11)
+            .text(tick(v))
+        })
 
-        if (viewMode === 'safety' && yieldPa) {
-          // ── FoS colorbar ──
-          gFixed.append('rect')
-            .attr('x', cbX).attr('y', oy).attr('width', cbW).attr('height', cbH)
-            .attr('fill', `url(#fos-grad-${instanceId})`).attr('rx', 4)
-            .attr('stroke', 'rgba(255,255,255,0.12)').attr('stroke-width', 0.5)
-
-          const fosBarScale = d3.scaleLinear().domain([0, 4]).range([oy + cbH, oy])
-          const fosTicks    = [0, 1, 2, 3, 4]
-          fosTicks.forEach((v) => {
-            const ty = fosBarScale(v)
-            gFixed.append('line')
-              .attr('x1', cbX + cbW).attr('y1', ty)
-              .attr('x2', cbX + cbW + 4).attr('y2', ty)
-              .attr('stroke', 'rgba(255,255,255,0.4)').attr('stroke-width', 0.8)
-            gFixed.append('text')
-              .attr('x', cbX + cbW + 7).attr('y', ty + 4)
-              .attr('fill', '#A0A0A0').attr('font-size', compact ? 8 : 9.5)
-              .text(v === 4 ? '4+' : String(v))
-          })
-          // Yield line at FoS = 1
-          const tyYield = fosBarScale(1)
+        const limit = safety ? 1 : yieldPa
+        if (limit <= top && limit > 0) {
+          const ty = cbScale(limit)
           gFixed.append('line')
-            .attr('x1', cbX - 4).attr('y1', tyYield)
-            .attr('x2', cbX + cbW + 4).attr('y2', tyYield)
-            .attr('stroke', '#ef4444').attr('stroke-width', 1.5)
-            .attr('stroke-dasharray', '3 2')
-          if (!compact) {
-            gFixed.append('text')
-              .attr('transform', `translate(${cbX + cbW + 52},${oy + cbH / 2}) rotate(-90)`)
-              .attr('text-anchor', 'middle').attr('fill', '#A0A0A0').attr('font-size', 10)
-              .text('Factor of Safety')
-          }
-        } else {
-          // ── Von Mises stress colorbar ──
-          gFixed.append('rect')
-            .attr('x', cbX).attr('y', oy).attr('width', cbW).attr('height', cbH)
-            .attr('fill', 'url(#cb-grad)').attr('rx', 4)
-            .attr('stroke', 'rgba(255,255,255,0.12)').attr('stroke-width', 0.5)
-
-          const cbScale = d3.scaleLinear().domain([0, colorDomainMax]).range([oy + cbH, oy])
-          d3.range(6).map((i) => (i / 5) * colorDomainMax).forEach((v) => {
-            const ty = cbScale(v)
-            gFixed.append('line')
-              .attr('x1', cbX + cbW).attr('y1', ty)
-              .attr('x2', cbX + cbW + 4).attr('y2', ty)
-              .attr('stroke', 'rgba(255,255,255,0.4)').attr('stroke-width', 0.8)
-            gFixed.append('text')
-              .attr('x', cbX + cbW + 7).attr('y', ty + 4)
-              .attr('fill', '#A0A0A0').attr('font-size', compact ? 8 : 9.5)
-              .text(`${(v / 1e6).toFixed(compact ? 1 : 2)}`)
-          })
-
-          if (yieldPa && yieldPa <= colorDomainMax) {
-            const ty = cbScale(yieldPa)
-            gFixed.append('line')
-              .attr('x1', cbX - 4).attr('y1', ty)
-              .attr('x2', cbX + cbW + 4).attr('y2', ty)
-              .attr('stroke', '#ef4444').attr('stroke-width', 1.5)
-              .attr('stroke-dasharray', '3 2')
-            gFixed.append('text')
-              .attr('x', cbX - 6).attr('y', ty + 4)
-              .attr('fill', '#ef4444').attr('font-size', 9).attr('text-anchor', 'end')
-              .text('yield')
-          }
-
-          if (!compact) {
-            gFixed.append('text')
-              .attr('transform', `translate(${cbX + cbW + 52},${oy + cbH / 2}) rotate(-90)`)
-              .attr('text-anchor', 'middle').attr('fill', '#A0A0A0').attr('font-size', 10)
-              .text('von Mises [MPa]')
-          }
+            .attr('x1', cbX - 5).attr('y1', ty).attr('x2', cbX + cbW + 5).attr('y2', ty)
+            .attr('stroke', C.ink).attr('stroke-width', 2)
+          gFixed.append('text')
+            .attr('x', cbX - 9).attr('y', ty + 4).attr('text-anchor', 'end')
+            .attr('fill', C.ink).attr('font-size', 11).attr('font-weight', 600)
+            .text('Yield')
         }
       }
 
       /* ── Principal stress vectors ── */
-      if (showVectors && stresses?.length > 0) {
+      if (showVectors && stresses?.length > 0 && ['stress', 'deformed'].includes(viewMode)) {
         const vecG     = g.append('g').attr('class', 'stress-vectors')
         const maxVM    = max_von_mises || 1
         const density  = vectorDensity ?? 2
@@ -1170,25 +1040,17 @@ const MeshViewer = forwardRef(function MeshViewer({
         })
       }
 
-      /* ── Caption / title ── */
+      /* ── Caption ── */
+      const caption = [
+        isCustom ? `${elements.length} triangles` : `${+geomW.toPrecision(4)} × ${+geomH.toPrecision(4)} m`,
+        !isCustom && `${nx} × ${ny} mesh`,
+        !useUndeformed && max_displacement > 0 && `movement shown ×${Math.round(animDispScale).toLocaleString('en-US')}`,
+      ].filter(Boolean).join('  ·  ')
       gFixed.append('text')
-        .attr('x', ox + bW / 2).attr('y', drawH + (compact ? 26 : 36))
-        .attr('text-anchor', 'middle').attr('fill', '#707070').attr('font-size', compact ? 9 : 11)
-        .text(isCustom
-          ? `${nodes.length} nodes  ·  ${elements.length} CST triangles`
-          : `${params.width} m × ${params.height} m  ·  ${meshData.nx}×${meshData.ny} Q4`)
-
-      const titleMap = {
-        undeformed: 'Undeformed Mesh',
-        deformed:   showOriginal ? 'Original (Undeformed)' : `Deformed  (×${Math.round(animDispScale)})`,
-        stress:     `von Mises Stress  (×${Math.round(animDispScale)})`,
-        safety:     yieldPa ? 'Factor of Safety Map' : 'Safety Map',
-      }
-      gFixed.append('text')
-        .attr('x', ox + bW / 2).attr('y', compact ? -6 : -12)
-        .attr('text-anchor', 'middle').attr('fill', '#FFFFFF')
-        .attr('font-size', compact ? 10 : 12).attr('font-weight', 600)
-        .text(titleMap[viewMode] ?? viewMode)
+        .attr('x', compact ? drawW / 2 : -M.left + 16).attr('y', drawH + M.bottom - 14)
+        .attr('text-anchor', compact ? 'middle' : 'start')
+        .attr('fill', C.ink2).attr('font-size', compact ? 11 : 12)
+        .text(caption)
     } // end drawFrame
 
     // ── Animation ────────────────────────────────────────────────
@@ -1198,9 +1060,10 @@ const MeshViewer = forwardRef(function MeshViewer({
     const runWaveAnimation = () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
       const start    = performance.now()
-      const duration = 1500
+      const duration = 900
       const loop = (now) => {
-        const t    = Math.min(1, (now - start) / duration)
+        newSolvePendingRef.current = false
+        const t    = Math.max(0, Math.min(1, (now - start) / duration))
         const ease = 1 - Math.pow(1 - t, 3)
         drawFrame(dispScale, ease)
         if (t < 1) animFrameRef.current = requestAnimationFrame(loop)
@@ -1210,11 +1073,19 @@ const MeshViewer = forwardRef(function MeshViewer({
     }
     replayWaveRef.current = viewMode === 'stress' ? runWaveAnimation : null
 
+    settleRef.current = () => {
+      if (!animFrameRef.current) return
+      cancelAnimationFrame(animFrameRef.current)
+      animFrameRef.current = null
+      drawFrame(dispScale, 1)
+    }
+
     if (isNewSolve && viewMode === 'deformed' && !showOriginal) {
       const start    = performance.now()
       const duration = 650
       const loop = (now) => {
-        const t    = Math.min(1, (now - start) / duration)
+        newSolvePendingRef.current = false
+        const t    = Math.max(0, Math.min(1, (now - start) / duration))
         const ease = 1 - Math.pow(1 - t, 3)
         drawFrame(dispScale * ease)
         if (t < 1) animFrameRef.current = requestAnimationFrame(loop)
@@ -1233,7 +1104,8 @@ const MeshViewer = forwardRef(function MeshViewer({
         animFrameRef.current = null
       }
     }
-  }, [meshData, viewMode, dispScale, params, showOriginal, yieldStrength, compact, loadType, customLoads, showVectors, vectorDensity, crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace])
+  }, [meshData, viewMode, dispScale, params, showOriginal, yieldStrength, compact, loadType, customLoads, showVectors, vectorDensity, crackPlacementActive, crackElemIdx, crackFailedElems, onCrackPlace,
+    crackMode, theme, scaleToYield, showPeaks, size])
 
   const editingEntry = editingLoad && (customLoads || []).find((l) => l.node === editingLoad.node)
 
@@ -1249,47 +1121,29 @@ const MeshViewer = forwardRef(function MeshViewer({
     exportPng: handleExport,
     exportReport: handleExportReport,
     resetView: handleResetView,
-  }), [meshData])
+    replay: () => replayWaveRef.current?.(),
+  }))
+
+  // Keep the editor inside the canvas, whichever node was clicked
+  const editorPos = editingLoad && {
+    left: Math.max(8, Math.min(editingLoad.x + 16, size.w - 248)),
+    top:  Math.max(8, Math.min(editingLoad.y - 20, size.h - 200)),
+  }
 
   return (
     <div ref={containerRef} className="mesh-viewer">
-      <svg ref={svgRef} />
+      <svg ref={svgRef} role="img" aria-label="Analysis result drawing" />
       <div ref={tipRef} className="fem-tooltip" />
-      {meshData && !compact && (
-        <span className="zoom-hint">scroll to zoom · drag to pan</span>
-      )}
-      {meshData && !compact && viewMode === 'stress' && (
-        <button
-          className="export-btn replay-wave-btn"
-          onClick={() => replayWaveRef.current?.()}
-          title="Replay the stress sweep animation"
-        >
-          ⟳ Replay
-        </button>
-      )}
       {loadType === 'custom' && editingEntry && (
-        <div className="load-edit-panel" style={{ left: editingLoad.x + 16, top: editingLoad.y - 20 }}>
-          <div className="load-edit-header">Load @ Node #{editingLoad.node}</div>
-          <label className="load-edit-field">
-            <span>Fx (N)</span>
-            <input
-              type="number" step="100" value={editingEntry.fx}
-              onChange={(e) => patchLoad({ fx: parseFloat(e.target.value) || 0 })}
-            />
-          </label>
-          <label className="load-edit-field">
-            <span>Fy (N)</span>
-            <input
-              type="number" step="100" value={editingEntry.fy}
-              onChange={(e) => patchLoad({ fy: parseFloat(e.target.value) || 0 })}
-            />
-          </label>
-          <div className="load-edit-mag">
-            |F| = {(Math.hypot(editingEntry.fx, editingEntry.fy) / 1000).toFixed(2)} kN
-          </div>
-          <div className="load-edit-actions">
-            <button className="load-edit-remove" onClick={removeLoad}>Remove</button>
-            <button className="load-edit-done" onClick={() => setEditingLoad(null)}>Done</button>
+        <div className="load-editor" style={editorPos}>
+          <h3>Load at this point</h3>
+          <NumberRow label="Right (+) / left (−)" unit="kN" step={1} value={editingEntry.fx / 1000}
+            onChange={(v) => patchLoad({ fx: v * 1000 })} />
+          <NumberRow label="Up (+) / down (−)" unit="kN" step={1} value={editingEntry.fy / 1000}
+            onChange={(v) => patchLoad({ fy: v * 1000 })} />
+          <div className="load-editor-actions">
+            <button className="btn btn-destructive" onClick={removeLoad}>Remove</button>
+            <button className="btn btn-primary" onClick={() => setEditingLoad(null)}>Done</button>
           </div>
         </div>
       )}

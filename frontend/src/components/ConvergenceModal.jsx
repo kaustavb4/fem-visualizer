@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import * as d3 from 'd3'
-
-const API = 'http://localhost:8000'
+import { postJson } from '../problems'
+import { Icon, Sheet } from './ui'
 
 // Relative to the currently-solved mesh: ~coarse, medium, fine, very fine.
 const LEVEL_FACTORS = [0.4, 0.7, 1, 1.5]
-const LEVEL_LABELS  = ['Coarse', 'Medium', 'Fine', 'Very Fine']
+const LEVEL_LABELS  = ['Coarse', 'Medium', 'Fine', 'Very fine']
 
 function computeLevels(mode, params, meshDensity) {
   const seen = new Set()
@@ -29,7 +29,7 @@ function computeLevels(mode, params, meshDensity) {
 }
 
 export default function ConvergenceModal({
-  mode, problemType, params, loadType, customLoads, femPoints, meshDensity, onClose,
+  mode, problemType, params, loadType, femPoints, meshDensity, onClose,
 }) {
   const [status, setStatus]     = useState('loading') // 'loading' | 'done' | 'error'
   const [points, setPoints]     = useState([])
@@ -42,32 +42,13 @@ export default function ConvergenceModal({
 
     const fetchOne = async (lvl) => {
       const isDraw = mode === 'draw'
-      const loadsPayload = loadType === 'custom'
-        ? customLoads.map(({ node, fx, fy }) => ({ node, fx, fy }))
-        : undefined
-      const url  = isDraw ? `${API}/solve_custom` : `${API}/solve`
-      const body = isDraw
-        ? {
-            points: femPoints,
-            E: params.E, nu: params.nu, load: params.load,
-            mesh_density: lvl.meshDensity,
-            custom_loads: loadsPayload,
-          }
-        : {
-            ...params, nx: lvl.nx, ny: lvl.ny,
-            problem_type: problemType, load_type: loadType,
-            custom_loads: loadsPayload,
-          }
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || 'Server error')
-      }
-      const data = await res.json()
+      const data = isDraw
+        ? await postJson('/solve_custom', {
+            points: femPoints, E: params.E, nu: params.nu, load: params.load, mesh_density: lvl.meshDensity,
+          })
+        : await postJson('/solve', {
+            ...params, nx: lvl.nx, ny: lvl.ny, problem_type: problemType, load_type: loadType,
+          })
       return { label: lvl.label, elements: data.elements.length, maxVM: data.max_von_mises }
     }
 
@@ -77,7 +58,7 @@ export default function ConvergenceModal({
 
       if (mode === 'draw' && !femPoints) {
         setStatus('error')
-        setErrorMsg('No solved shape to base the study on.')
+        setErrorMsg('Analyze your shape first, then check its mesh.')
         return
       }
 
@@ -92,7 +73,7 @@ export default function ConvergenceModal({
 
       if (ok.length === 0) {
         setStatus('error')
-        setErrorMsg('Could not run the convergence study — is the backend reachable?')
+        setErrorMsg(results[0].reason.message)
         return
       }
       setPoints(ok)
@@ -103,49 +84,34 @@ export default function ConvergenceModal({
     return () => { cancelled = true }
   }, [])
 
-  useEffect(() => {
-    const onKeyDown = (e) => { if (e.key === 'Escape') onClose() }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  // Compare the two finest meshes: a small change means the result has settled
+  const last = points[points.length - 1], prev = points[points.length - 2]
+  const change = prev && last.maxVM > 0 ? Math.abs(last.maxVM - prev.maxVM) / last.maxVM * 100 : 0
 
   return (
-    <div className="convergence-backdrop" onClick={onClose}>
-      <div className="convergence-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="convergence-modal-header">
-          <span>Mesh Convergence Study</span>
-          <button className="convergence-close-btn" onClick={onClose} title="Close">×</button>
-        </div>
-        <div className="convergence-modal-body">
-          {status === 'loading' && (
-            <div className="status-msg loading convergence-status">
-              <span className="big-spinner" />
-              <span>Running solves at multiple mesh densities…</span>
-            </div>
-          )}
-          {status === 'error' && (
-            <div className="status-msg error convergence-status">
-              <span>⚠</span>
-              <span>{errorMsg}</span>
-            </div>
-          )}
-          {status === 'done' && points.length >= 2 && (
-            <>
-              <ConvergenceChart points={points} />
-              <p className="convergence-hint">
-                Max von Mises stress vs. element count across {points.length} mesh densities.
-                Values flattening out indicate the solution has converged.
-              </p>
-            </>
-          )}
-          {status === 'done' && points.length < 2 && (
-            <div className="status-msg convergence-status">
-              <span>Not enough distinct mesh densities to plot — try a coarser or finer base mesh.</span>
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
+    <Sheet label="Mesh accuracy" className="convergence" onClose={onClose}>
+      <header className="sheet-header">
+        <h2>Mesh accuracy</h2>
+        <button className="btn btn-icon" onClick={onClose} aria-label="Close" title="Close"><Icon name="close" /></button>
+      </header>
+      {status === 'loading' && (
+        <div className="state"><span className="spinner" /><p>Solving with several meshes…</p></div>
+      )}
+      {status === 'error' && <div className="state"><Icon name="warn" size={30} /><p>{errorMsg}</p></div>}
+      {status === 'done' && points.length >= 2 && (
+        <>
+          <p className="convergence-summary">
+            <strong>{change < 5 ? 'The result has settled.' : 'The result is still changing.'}</strong>{' '}
+            Peak stress differs by {change.toFixed(1)}% between the two finest meshes.
+            {change >= 5 && ' Try a finer mesh. At sharp corners and supports, stress can keep rising however fine it gets.'}
+          </p>
+          <ConvergenceChart points={points} />
+        </>
+      )}
+      {status === 'done' && points.length < 2 && (
+        <div className="state"><p>There aren’t enough different meshes to compare. Choose a finer mesh and try again.</p></div>
+      )}
+    </Sheet>
   )
 }
 
@@ -178,7 +144,7 @@ function ConvergenceChart({ points }) {
 
       {yTicks.map((t) => (
         <text key={`y-${t}`} x={M.left - 8} y={yScale(t) + 3} textAnchor="end" className="convergence-tick-label">
-          {t.toFixed(2)}
+          {+t.toPrecision(3)}
         </text>
       ))}
       {xTicks.map((t) => (
@@ -188,11 +154,11 @@ function ConvergenceChart({ points }) {
       ))}
 
       <text x={M.left + innerW / 2} y={H - 4} textAnchor="middle" className="convergence-axis-label">
-        Number of Elements
+        Number of elements
       </text>
       <text x={14} y={M.top + innerH / 2} textAnchor="middle" className="convergence-axis-label"
         transform={`rotate(-90, 14, ${M.top + innerH / 2})`}>
-        Max von Mises [MPa]
+        Peak stress (MPa)
       </text>
 
       <path d={lineGen(points)} className="convergence-line" fill="none" />
