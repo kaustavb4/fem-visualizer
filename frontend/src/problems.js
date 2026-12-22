@@ -100,7 +100,8 @@ export const fmtMass = (kg) => (kg < 1 ? `${sig3(kg * 1000)} g` : `${sig3(kg)} k
 
 export const fmtFactor = (f) => (f >= 10 ? Math.round(f).toLocaleString('en-US') : f.toFixed(2))
 
-export const API = 'http://localhost:8000'
+// Hosted, the solver shares the page's address
+export const API = import.meta.env.DEV ? 'http://localhost:8000' : ''
 
 export async function postJson(path, body, signal) {
   let res
@@ -113,7 +114,9 @@ export async function postJson(path, body, signal) {
     })
   } catch (e) {
     if (e.name === 'AbortError') throw e
-    throw new Error('Can’t reach the solver. Start the backend on port 8000, then try again.')
+    throw new Error(import.meta.env.DEV
+      ? 'Can’t reach the solver. Start the backend on port 8000, then try again.'
+      : 'Can’t reach the solver. Check your connection, then try again in a minute.')
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))

@@ -71,6 +71,12 @@ The app will open at `http://localhost:3000`.
 
 ---
 
+## Hosting
+
+The `Dockerfile` builds the page and runs it together with the solver on one port. `render.yaml` sets this up on [Render](https://render.com)'s free plan: choose **New → Blueprint** and pick this repository.
+
+---
+
 ## Future Features
 
 - [ ] 3D FEM support (hexahedral elements)
