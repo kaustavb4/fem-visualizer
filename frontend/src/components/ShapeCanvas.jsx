@@ -9,7 +9,7 @@ const GRID_PX     = 24 // grid pitch at 100% zoom; the background scales with it
 export default function ShapeCanvas({
   points, closed, onAddPoint, onClose, containerRef, snapEnabled, pxPerMeter,
   onUndo, onRedo, canUndo, canRedo,
-  conditions, tool, loadDirection, onPick, onSplit,
+  conditions, tool, loadDirection, onPick, onSplit, holes, onAddHole, onRemoveHole,
 }) {
   const [cursor, setCursor] = useState(null)
   const [nearFirst, setNearFirst] = useState(false)
@@ -48,6 +48,10 @@ export default function ShapeCanvas({
     getLocalPoint(e).map((v) => Math.round(v / GRID_PX) * GRID_PX)
 
   const handleClick = (e) => {
+    if (closed && tool === 'hole') {
+      onAddHole(snapEnabled ? getSnappedLocalPoint(e) : getLocalPoint(e))
+      return
+    }
     // detail > 1 is the second click of a double-click, not a new corner
     if (closed || e.detail > 1) return
     const [x, y] = snapEnabled ? getSnappedLocalPoint(e) : getLocalPoint(e)
@@ -120,6 +124,7 @@ export default function ShapeCanvas({
 
   // A keyboard click has no position, so it splits the edge in the middle
   const pickEdge = (e, i) => {
+    if (tool === 'hole') return
     if (tool !== 'split') { onPick(`edge:${i}`); return }
     const [a, b] = edgeEnds(points, i)
     const d = [b[0] - a[0], b[1] - a[1]]
@@ -138,7 +143,8 @@ export default function ShapeCanvas({
     tabIndex: 0,
     role: 'button',
     'aria-label': `${name}: ${type === 'load' ? 'loaded' : type ?? 'free'}`,
-    onClick: onActivate,
+    // The canvas behind also listens for clicks, to place holes
+    onClick: (e) => { e.stopPropagation(); onActivate(e) },
     onKeyDown: (e) => {
       if (e.key !== 'Enter' && e.key !== ' ') return
       e.preventDefault()
@@ -173,8 +179,19 @@ export default function ShapeCanvas({
           {closed ? (
             <>
               <polygon points={polyStr} className="shape-poly-closed" vectorEffect="non-scaling-stroke" />
+              {holes.map((h, i) => {
+                const type = conditions[`hole:${i}`]
+                return (
+                  <circle key={`hole${i}`} cx={h.x} cy={h.y} r={h.r} className={`pick-hole${tool === 'hole' ? ' is-removable' : ''}`}
+                    vectorEffect="non-scaling-stroke"
+                    {...pickProps(`Hole ${i + 1}, ${Math.round((h.r * 2000) / pxPerMeter)} mm`, type, () => {
+                      if (tool === 'hole') onRemoveHole(i)
+                      else if (tool !== 'split') onPick(`hole:${i}`)
+                    })} />
+                )
+              })}
               {Object.entries(conditions).map(([key, type]) => (
-                <ConditionMark key={key} place={parseKey(key)} type={type} points={points}
+                <ConditionMark key={key} place={parseKey(key)} type={type} points={points} holes={holes}
                   direction={loadDirection} px={1 / transform.k} />
               ))}
               {points.map((_, i) => {
@@ -215,7 +232,7 @@ export default function ShapeCanvas({
           {points.map(([x, y], i) => (closed && tool !== 'split' ? (
             <circle key={i} cx={x} cy={y} r={7 / transform.k} vectorEffect="non-scaling-stroke"
               className={`pick-corner${conditions[`corner:${i}`] ? ` is-${conditions[`corner:${i}`]}` : ''}`}
-              {...pickProps(`Corner ${i + 1}`, conditions[`corner:${i}`], () => onPick(`corner:${i}`))} />
+              {...pickProps(`Corner ${i + 1}`, conditions[`corner:${i}`], () => { if (tool !== 'hole') onPick(`corner:${i}`) })} />
           ) : (
             <circle key={i} cx={x} cy={y} r={4} className="shape-point" vectorEffect="non-scaling-stroke" />
           )))}
@@ -263,7 +280,8 @@ export default function ShapeCanvas({
 
 // Standard engineering symbols, drawn on the outside of the part.
 // px = one screen pixel in drawing units, so symbols keep their size.
-function ConditionMark({ place, type, points, direction, px }) {
+function ConditionMark({ place, type, points, holes, direction, px }) {
+  if (place.kind === 'hole') return <HoleMark hole={holes[place.index]} type={type} direction={direction} px={px} />
   const isEdge = place.kind === 'edge'
   const [a, b] = isEdge ? edgeEnds(points, place.index) : [points[place.index], points[place.index]]
   const out = outwardNormal(points, place)
@@ -275,7 +293,7 @@ function ConditionMark({ place, type, points, direction, px }) {
   }
 
   if (type === 'load') {
-    const [dx, dyUp] = LOAD_DIRECTIONS[direction]
+    const [dx, dyUp] = direction === 'into' ? [-out[0], out[1]] : LOAD_DIRECTIONS[direction]
     const dy = -dyUp
     const pulling = dx * out[0] + dy * out[1] > 0.01
     // A load running along the edge sits beside it so the arrows stay readable
@@ -287,8 +305,7 @@ function ConditionMark({ place, type, points, direction, px }) {
           const p = at(t, beside)
           const tip = beside ? [p[0] + dx * 17 * px, p[1] + dy * 17 * px] : pulling ? [p[0] + dx * 40 * px, p[1] + dy * 40 * px] : [p[0] - dx * 5 * px, p[1] - dy * 5 * px]
           const tail = [tip[0] - dx * 34 * px, tip[1] - dy * 34 * px]
-          const wing = (s) => [tip[0] - (dx * 9 - dy * s * 5) * px, tip[1] - (dy * 9 + dx * s * 5) * px]
-          return <path key={t} d={`M${tail}L${tip}M${wing(1)}L${tip}L${wing(-1)}`} vectorEffect="non-scaling-stroke" />
+          return <path key={t} d={arrowPath(tail, tip, px)} vectorEffect="non-scaling-stroke" />
         })}
       </g>
     )
@@ -327,6 +344,34 @@ function ConditionMark({ place, type, points, direction, px }) {
             <path d={`M${at(0, 14)}L${at(1, 14)}`} vectorEffect="non-scaling-stroke" />
           </>
         )}
+    </g>
+  )
+}
+
+function arrowPath(tail, tip, px) {
+  const len = Math.hypot(tip[0] - tail[0], tip[1] - tail[1]) || 1
+  const dx = (tip[0] - tail[0]) / len, dy = (tip[1] - tail[1]) / len
+  const wing = (s) => [tip[0] - (dx * 9 - dy * s * 5) * px, tip[1] - (dy * 9 + dx * s * 5) * px]
+  return `M${tail}L${tip}M${wing(1)}L${tip}L${wing(-1)}`
+}
+
+// Fixed holes get a hatched rim, pins a center dot, loads an arrow
+function HoleMark({ hole: { x, y, r }, type, direction, px }) {
+  const around = (n) => Array.from({ length: n }, (_, i) => [Math.cos((2 * Math.PI * i) / n), Math.sin((2 * Math.PI * i) / n)])
+  if (type === 'load') {
+    const paths = direction === 'into'
+      ? around(6).map(([dx, dy]) => arrowPath([x, y], [x + dx * r, y + dy * r], px * 0.7))
+      : [arrowPath([x, y], [x + LOAD_DIRECTIONS[direction][0] * (r + 34 * px), y - LOAD_DIRECTIONS[direction][1] * (r + 34 * px)], px)]
+    return <g className="mark mark-load">{paths.map((d) => <path key={d} d={d} vectorEffect="non-scaling-stroke" />)}</g>
+  }
+  return (
+    <g className="mark">
+      <circle cx={x} cy={y} r={r} vectorEffect="non-scaling-stroke" />
+      {type === 'sliding'
+        ? <circle cx={x} cy={y} r={Math.min(4 * px, r / 2)} className="mark-solid" vectorEffect="non-scaling-stroke" />
+        : around(12).map(([dx, dy]) => (
+          <path key={`${dx},${dy}`} vectorEffect="non-scaling-stroke" d={`M${x + dx * r},${y + dy * r}L${x + dx * r * 0.6},${y + dy * r * 0.6}`} />
+        ))}
     </g>
   )
 }

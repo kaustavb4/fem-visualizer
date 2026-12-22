@@ -44,7 +44,7 @@ export default function ConvergenceModal({
       const isDraw = mode === 'draw'
       const data = isDraw
         ? await postJson('/solve_custom', {
-            ...shape, E: params.E, nu: params.nu, mesh_density: lvl.meshDensity,
+            ...shape, mesh_density: lvl.meshDensity,
           })
         : await postJson('/solve', {
             ...params, nx: lvl.nx, ny: lvl.ny, problem_type: problemType, load_type: loadType,

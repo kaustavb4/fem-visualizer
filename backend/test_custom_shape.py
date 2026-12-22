@@ -1,6 +1,6 @@
 """Checks the drawn-shape solver against textbook results. Run: python test_custom_shape.py"""
 import numpy as np
-from fem import _polygon_area, _triangle_area, solve_custom_shape
+from fem import _polygon_area, _triangle_area, solve_custom_shape, solve_fem, solve_fem_crack_step
 
 E, NU = 200e9, 0.3
 BEAM = [[0, 0], [2, 0], [2, 0.5], [0, 0.5]]  # edges: 0 bottom, 1 right, 2 top, 3 left
@@ -79,6 +79,65 @@ def test_loose_parts_are_refused():
         except ValueError:
             continue
         raise AssertionError(f'{supports} should not hold the part')
+
+
+def total(r, axis): return sum(x[axis] for x in r['reactions'])
+
+
+def test_hole_concentrates_stress():
+    # Kirsch: stress beside a small hole in a wide pulled plate is 3 times the average
+    plate, S = [[0, 0], [2, 0], [2, 2], [0, 2]], 1e6
+    r = solve_custom_shape(plate, holes=[[1, 1, 0.08]], supports=[edge(3, type='sliding'), edge(0, type='sliding')],
+                           loads=[edge(1, fx=S * 2)])
+    close(r['max_von_mises'], 3 * S, 0.05, 'stress at hole')
+
+
+def test_meshes_with_holes_have_no_gaps():
+    rng = np.random.default_rng(1)
+    solved = 0
+    for _ in range(60):
+        holes = [[rng.uniform(.1, 1.9), rng.uniform(.1, .9), rng.uniform(.02, .25)] for _ in range(rng.integers(1, 4))]
+        try:
+            r = solve_custom_shape([[0, 0], [2, 0], [2, 1], [0, 1]], mesh_density=int(rng.integers(6, 36)), holes=holes,
+                                   supports=[edge(3, type='fixed')], loads=[{'kind': 'hole', 'index': 0, 'fy': -1e4}])
+        except ValueError as e:
+            assert 'too close' in str(e), e
+            continue
+        solved += 1
+        # Rims are polygons, so slightly less than the full circle is removed
+        close(r['area'], 2 - sum(np.pi * h[2] ** 2 for h in holes), 0.004, f'area with {holes}')
+        close(total(r, 'fy'), 1e4, 1e-6, 'support force')
+    assert solved > 15, f'only {solved} layouts solved'
+
+
+def test_pin_and_pressure():
+    pin = {'kind': 'hole', 'index': 0, 'type': 'sliding'}
+    beam = dict(holes=[[0.25, 0.25, 0.1]], loads=[{'kind': 'edge', 'index': 2, 'push': 1e4}])
+    try:
+        solve_custom_shape(BEAM, supports=[pin], **beam)
+    except ValueError as e:
+        assert 'spin' in str(e)
+    else:
+        raise AssertionError('one pin should not hold a part')
+    r = solve_custom_shape(BEAM, supports=[pin, corner(1, type='sliding')], **beam)
+    # Load centered at x = 1, pin at 0.25, roller at 2
+    close(r['reactions'][1]['fy'], 1e4 * 0.75 / 1.75, 1e-3, 'roller force')
+    close(total(r, 'fy'), 1e4, 1e-6, 'total support force')
+    assert abs(r['reactions'][0]['moment']) < 1, 'a pin carries no moment'
+
+
+def test_thickness_weight_and_reactions():
+    weight = 2 * 0.5 * 0.1 * 7850 * 9.81
+    a = solve_custom_shape(BEAM, thickness=0.1, density=7850, self_weight=True, supports=[edge(3, type='fixed')])
+    b = solve_fem(thickness=0.1, density=7850, self_weight=True, load=-1e4)
+    c = solve_fem_crack_step(thickness=0.1, density=7850, self_weight=True, load=-1e4, excluded_elements=[])
+    close(total(a, 'fy'), weight, 1e-6, 'drawn part weight')
+    close(a['reactions'][0]['moment'], weight * 1, 1e-3, 'moment from weight')
+    for r in (b, c):
+        close(total(r, 'fy'), weight + 1e4, 1e-6, 'model weight and load')
+    close(b['reactions'][0]['moment'], weight * 1 + 1e4 * 2, 1e-3, 'model moment')
+    thin, thick = solve_fem(thickness=0.1), solve_fem(thickness=1)
+    close(thin['max_von_mises'], 10 * thick['max_von_mises'], 1e-6, 'thickness scaling')
 
 
 if __name__ == '__main__':

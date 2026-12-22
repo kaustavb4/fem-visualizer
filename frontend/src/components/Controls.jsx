@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { PROBLEMS, MATERIALS, RECT_BEAMS, matchMaterial, yieldPascals, fmtFactor } from '../problems'
-import { countConditions } from '../shape'
+import { PROBLEMS, MATERIALS, RECT_BEAMS, matchMaterial, yieldPascals, fmtFactor, fmtForce, fmtMass, reactionName } from '../problems'
+import { clearance, countConditions } from '../shape'
 import { Group, Icon, NumberRow, Row, Segmented, SliderRow, ToggleRow } from './ui'
 
 const LAST_STEP = 20
@@ -55,18 +55,27 @@ export default function Controls(props) {
       )}
 
       {isDraw && <DrawingGroup {...props} />}
+      {isDraw && props.holes.length > 0 && <HolesGroup {...props} />}
 
       <LoadGroup {...props} />
       <MaterialGroup {...props} />
 
-      {!isDraw && (
-        <Group title="Size">
-          <NumberRow label="Width" unit="m" value={params.width} min={0.05} max={100} step={0.1} onChange={set('width')} />
-          <NumberRow label="Height" unit="m" value={params.height} min={0.05} max={100} step={0.05} onChange={set('height')} />
-        </Group>
-      )}
+      <Group title="Size">
+        {!isDraw && (
+          <>
+            <NumberRow label="Width" unit="m" value={params.width} min={0.05} max={100} step={0.1} onChange={set('width')} />
+            <NumberRow label="Height" unit="m" value={params.height} min={0.05} max={100} step={0.05} onChange={set('height')} />
+          </>
+        )}
+        <NumberRow label="Thickness" unit="mm" value={+(params.thickness * 1000).toPrecision(6)} min={0.1} max={10000} step={5}
+          onChange={(v) => set('thickness')(v / 1000)} />
+        {props.meshData?.area > 0 && (
+          <Row label="Weight"><span className="row-value">{fmtMass(props.meshData.area * params.thickness * params.density)}</span></Row>
+        )}
+      </Group>
 
       <MeshGroup {...props} />
+      {mode !== 'crack' && props.meshData?.reactions?.length > 0 && <ReactionsGroup {...props} />}
     </aside>
   )
 }
@@ -146,6 +155,46 @@ function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, conditions, s
   )
 }
 
+const PX_TO_MM = 1000 / 120 // the drawing's 120 px per meter
+
+function HolesGroup({ shapePoints, holes, onResizeHole, onRemoveHole }) {
+  return (
+    <Group title="Holes" footer="The mesh is finer around holes, where stress builds up.">
+      {holes.map((h, i) => (
+        <div className="hole-row" key={i}>
+          <NumberRow label={`Hole ${i + 1} diameter`} unit="mm" step={10} min={20}
+            max={Math.max(20, Math.floor(clearance(shapePoints, holes, h.x, h.y, i) * 0.9 * 2 * PX_TO_MM))}
+            value={+(h.r * 2 * PX_TO_MM).toPrecision(4)} onChange={(d) => onResizeHole(i, d / 2 / PX_TO_MM)} />
+          <button type="button" className="btn btn-icon" aria-label={`Remove hole ${i + 1}`} title="Remove hole" onClick={() => onRemoveHole(i)}>
+            <Icon name="trash" size={16} />
+          </button>
+        </div>
+      ))}
+    </Group>
+  )
+}
+
+const signed = (v, plus, minus) => `${fmtForce(v)} ${v > 0 ? plus : minus}`
+
+function ReactionsGroup({ meshData }) {
+  const largest = Math.max(...meshData.reactions.map((r) => Math.hypot(r.fx, r.fy)))
+  const small = (v) => Math.abs(v) < largest * 1e-3
+  return (
+    <Group title="Support forces" footer="How hard each support pushes back on the part. Together they balance the load.">
+      {meshData.reactions.map((r, i) => (
+        <Row key={i} label={reactionName(r)}>
+          <span className="row-value reaction">
+            {small(r.fx) && small(r.fy) && 'No force'}
+            {!small(r.fy) && <span>{signed(r.fy, 'up', 'down')}</span>}
+            {!small(r.fx) && <span>{signed(r.fx, 'right', 'left')}</span>}
+            {Math.abs(r.moment) > largest * 1e-3 && <span>{fmtForce(r.moment)}·m turning</span>}
+          </span>
+        </Row>
+      ))}
+    </Group>
+  )
+}
+
 function LoadGroup({
   mode, problemType, params, setParams, loadType, onLoadType, customLoads, onClearLoads, customMeshData,
   conditions, loadDirection, setLoadDirection,
@@ -185,7 +234,7 @@ function LoadGroup({
           {mode === 'draw' && (
             <Row label="Direction" stacked>
               <Segmented label="Load direction" className="segmented-fill" value={loadDirection} onChange={setLoadDirection}
-                options={[{ id: 'down', label: 'Down' }, { id: 'up', label: 'Up' }, { id: 'left', label: 'Left' }, { id: 'right', label: 'Right' }]} />
+                options={[{ id: 'down', label: 'Down' }, { id: 'up', label: 'Up' }, { id: 'left', label: 'Left' }, { id: 'right', label: 'Right' }, { id: 'into', label: 'Into', title: 'Even pressure, straight into the surface' }]} />
             </Row>
           )}
           {mode !== 'draw' && !pullOnly && (
@@ -197,6 +246,8 @@ function LoadGroup({
           )}
         </>
       )}
+      <ToggleRow label="Include its own weight" checked={params.self_weight}
+        onChange={(on) => setParams((p) => ({ ...p, self_weight: on }))} />
     </Group>
   )
 }
@@ -212,7 +263,7 @@ function MaterialGroup({ params, setParams, yieldStrength, setYieldStrength }) {
         <select value={material?.label ?? ''}
           onChange={(e) => {
             const m = MATERIALS.find((x) => x.label === e.target.value)
-            setParams((p) => ({ ...p, E: m.E, nu: m.nu }))
+            setParams((p) => ({ ...p, E: m.E, nu: m.nu, density: m.density }))
             setYieldStrength(m.yieldMPa)
           }}>
           {!material && <option value="" disabled>Custom</option>}
@@ -225,6 +276,8 @@ function MaterialGroup({ params, setParams, yieldStrength, setYieldStrength }) {
         value={+(params.E / 1e9).toPrecision(4)} onChange={(v) => setParams((p) => ({ ...p, E: v * 1e9 }))} />
       <NumberRow label="Poisson’s ratio" min={0.01} max={0.49} step={0.01}
         value={params.nu} onChange={(v) => setParams((p) => ({ ...p, nu: v }))} />
+      <NumberRow label="Density" unit="kg/m³" min={1} step={50}
+        value={params.density} onChange={(v) => setParams((p) => ({ ...p, density: v }))} />
     </Group>
   )
 }

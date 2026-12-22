@@ -5,6 +5,9 @@ from scipy.spatial import Delaunay
 from scipy.spatial import QhullError
 
 
+GRAVITY = 9.81
+
+
 def create_mesh(nx: int, ny: int, width: float, height: float):
     xs = np.linspace(0, width, nx + 1)
     ys = np.linspace(0, height, ny + 1)
@@ -225,10 +228,53 @@ def _setup_bc_load(problem_type: str, nodes: np.ndarray, elements: np.ndarray,
     return sorted(constrained), F
 
 
+def _weight(nodes: np.ndarray, elements: np.ndarray, density: float, t: float) -> np.ndarray:
+    """Nodal forces from the part's own weight (equal rectangular Q4 elements)."""
+    F = np.zeros(2 * len(nodes))
+    if len(elements):
+        dx, dy = nodes[elements[0][2]] - nodes[elements[0][0]]
+        np.add.at(F, 2 * elements.flatten() + 1, -dx * dy * t * density * GRAVITY / 4)
+    return F
+
+
+def _reaction(nodes: np.ndarray, idx, R: np.ndarray, **info) -> dict:
+    """Total force and moment a support puts on the part, about the support's center."""
+    idx = np.asarray(idx, dtype=int)
+    p, f = nodes[idx], R[idx]
+    c = p.mean(axis=0)
+    d = p - c
+    return {**info, 'x': float(c[0]), 'y': float(c[1]),
+            'fx': float(f[:, 0].sum()), 'fy': float(f[:, 1].sum()),
+            'moment': float((d[:, 0] * f[:, 1] - d[:, 1] * f[:, 0]).sum())}
+
+
+def _preset_extras(problem_type, nodes, elements, constrained, K, U, F, elem_stress, width, t) -> dict:
+    """Nodal stress components, support forces and area shared by the preset solvers."""
+    used = np.unique(elements)
+    acc, cnt = np.zeros((len(nodes), 3)), np.zeros(len(nodes))
+    for k in range(4):
+        np.add.at(acc, elements[:, k], np.array(elem_stress))
+        np.add.at(cnt, elements[:, k], 1)
+    R = (K @ U - F).reshape(-1, 2)
+    held = np.intersect1d(np.unique(np.array(constrained, dtype=int) // 2), used)
+    if problem_type in ('simply_supported', 'fixed_fixed', 't_beam'):
+        left = nodes[held, 0] < width / 2
+        groups = [('Left support', held[left]), ('Right support', held[~left])]
+    else:
+        groups = [('Support', held)]
+    dx, dy = nodes[elements[0][2]] - nodes[elements[0][0]] if len(elements) else (0, 0)
+    return {
+        'node_stress': (acc / np.maximum(cnt, 1)[:, None]).tolist(),
+        'reactions': [_reaction(nodes, idx, R, name=name) for name, idx in groups if len(idx)],
+        'area': float(dx * dy * len(elements)),
+    }
+
+
 def solve_fem(nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5,
               E: float = 200e9, nu: float = 0.3, load: float = -10_000.0,
               problem_type: str = 'cantilever', load_type: str = 'point',
-              custom_loads: list | None = None) -> dict:
+              custom_loads: list | None = None, thickness: float = 1.0,
+              density: float = 0.0, self_weight: bool = False) -> dict:
 
     nodes, all_elems = create_mesh(nx, ny, width, height)
     n_nodes = len(nodes)
@@ -240,7 +286,7 @@ def solve_fem(nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5
 
     K = lil_matrix((n_dof, n_dof))
     for elem in elements:
-        ke = _ke(nodes[elem], D)
+        ke = _ke(nodes[elem], D, thickness)
         dofs = [2 * n + d for n in elem for d in range(2)]
         for i, di in enumerate(dofs):
             for j, dj in enumerate(dofs):
@@ -249,6 +295,8 @@ def solve_fem(nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5
 
     constrained, F = _setup_bc_load(problem_type, nodes, elements, n_dof, width, height, load,
                                      load_type, custom_loads)
+    if self_weight:
+        F += _weight(nodes, elements, density, thickness)
     free = [i for i in range(n_dof) if i not in set(constrained)]
 
     U = np.zeros(n_dof)
@@ -305,6 +353,7 @@ def solve_fem(nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5
         'max_vm_node_idx':   max_vm_node_idx,
         'problem_type': problem_type,
         'load_type': load_type,
+        **_preset_extras(problem_type, nodes, elements, constrained, K, U, F, elem_stress, width, thickness),
     }
     if problem_type == 'plate_hole':
         result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': min(width, height) * 0.22}
@@ -317,7 +366,8 @@ def solve_fem_crack_step(
     nx: int = 16, ny: int = 8, width: float = 2.0, height: float = 0.5,
     E: float = 200e9, nu: float = 0.3, load: float = -10_000.0,
     problem_type: str = 'cantilever', load_type: str = 'point',
-    excluded_elements: list | None = None,
+    excluded_elements: list | None = None, thickness: float = 1.0,
+    density: float = 0.0, self_weight: bool = False,
 ) -> dict:
     """Like solve_fem but removes specified element indices from the stiffness matrix.
 
@@ -337,7 +387,7 @@ def solve_fem_crack_step(
     for i, elem in enumerate(elements):
         if i in dead:
             continue
-        ke   = _ke(nodes[elem], D)
+        ke   = _ke(nodes[elem], D, thickness)
         dofs = [2 * n + d for n in elem for d in range(2)]
         for r, dr in enumerate(dofs):
             for c, dc in enumerate(dofs):
@@ -350,6 +400,9 @@ def solve_fem_crack_step(
     constrained, F = _setup_bc_load(
         problem_type, nodes, live, n_dof, width, height, load, load_type
     )
+    loaded_nodes = set((np.nonzero(F)[0] // 2).tolist())
+    if self_weight:
+        F += _weight(nodes, live, density, thickness)
     free = [i for i in range(n_dof) if i not in set(constrained)]
 
     U = np.zeros(n_dof)
@@ -361,7 +414,6 @@ def solve_fem_crack_step(
 
     # A detached piece makes the system singular: NaN or absurdly large
     # displacements. Losing every loaded node means nothing carries the load.
-    loaded_nodes = set((np.nonzero(F)[0] // 2).tolist())
     lost_load    = bool(loaded_nodes) and loaded_nodes.isdisjoint(live.flatten().tolist())
     collapsed    = lost_load or not np.all(np.isfinite(U)) \
         or float(np.max(np.abs(U))) > 10 * max(width, height)
@@ -422,6 +474,9 @@ def solve_fem_crack_step(
         'problem_type': problem_type,
         'load_type': load_type,
         'collapsed': collapsed,
+        **_preset_extras(problem_type, nodes, live if len(live) else elements, constrained, K, U, F,
+                         [elem_stress[i] for i in range(n_elem) if i not in dead] if len(live) else elem_stress,
+                         width, thickness),
     }
     if problem_type == 'plate_hole':
         result['hole'] = {'cx': width / 2, 'cy': height / 2, 'r': min(width, height) * 0.22}
@@ -467,65 +522,113 @@ def _triangle_area(a, b, c) -> float:
     return abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2.0
 
 
-def triangulate_polygon(points, target_n: int = 16):
-    """Mesh the interior of a closed polygon with a Delaunay triangulation.
+def _check_holes(poly: np.ndarray, holes: list):
+    for i, (x, y, r) in enumerate(holes):
+        gap = _edge_distance(x, y, poly) - r
+        if not _point_in_polygon(x, y, poly) or gap < 0.05 * r:
+            raise ValueError(f'Hole {i + 1} is too close to the edge. Move it or make it smaller')
+        for x2, y2, r2 in holes[:i]:
+            if np.hypot(x - x2, y - y2) - r - r2 < 0.05 * min(r, r2):
+                raise ValueError(f'Hole {i + 1} is too close to another hole')
 
-    Boundary nodes are placed along subdivided edges, interior nodes on a
-    grid filtered to lie inside the polygon, then a Delaunay triangulation
-    of the combined point set is filtered to keep only triangles whose
-    centroid lies inside the polygon (drops convex-hull artifacts for
-    non-convex shapes).
+
+def triangulate_polygon(points, target_n: int = 16, holes: list | None = None):
+    """Mesh the inside of a closed polygon, minus round holes given as (x, y, r).
+
+    Nodes are placed along the edges and hole rims, on rings that grow coarser
+    away from each hole, and on a regular grid elsewhere. A Delaunay
+    triangulation is then trimmed to the triangles that lie in the part.
     """
     poly = np.array(points, dtype=float)
     if _polygon_area(poly) < 0:
         poly = poly[::-1]
+    holes = holes or []
+    _check_holes(poly, holes)
 
     minx, miny = poly.min(axis=0)
     maxx, maxy = poly.max(axis=0)
-    span_x, span_y = max(maxx - minx, 1e-9), max(maxy - miny, 1e-9)
+    step = max(max(maxx - minx, maxy - miny) / max(target_n, 1), 1e-6)
 
-    step = max(max(span_x, span_y) / max(target_n, 1), 1e-6)
+    # Rims need enough sides to look and act round, and more in narrow gaps
+    rims = []
+    for i, (x, y, r) in enumerate(holes):
+        gap = _edge_distance(x, y, poly) - r
+        for k, (x2, y2, r2) in enumerate(holes):
+            if k != i:
+                gap = min(gap, np.hypot(x - x2, y - y2) - r - r2)
+        rims.append(int(np.clip(np.ceil(2 * np.pi * r / min(step, gap)), 32, 160)))
 
-    # Split every edge into pieces of about the same size as the interior grid
-    n_edges = len(poly)
+    def hole_gap(p):
+        return min((np.hypot(p[0] - x, p[1] - y) - r for x, y, r in holes), default=np.inf)
+
     boundary_pts = []
-    for i in range(n_edges):
-        p1, p2 = poly[i], poly[(i + 1) % n_edges]
+
+    def add_edge(p1, p2):
+        length = np.hypot(*(p2 - p1))
+        finest = min((2 * np.pi * h[2] / n for h, n in zip(holes, rims)), default=step)
+        if length > max(hole_gap((p1 + p2) / 2), finest):
+            mid = (p1 + p2) / 2
+            add_edge(p1, mid); add_edge(mid, p2)
+        else:
+            boundary_pts.append(p1)
+
+    for i in range(len(poly)):
+        p1, p2 = poly[i], poly[(i + 1) % len(poly)]
         n = max(2, int(np.ceil(np.hypot(*(p2 - p1)) / step - 1e-9)))
         for t in range(n):
-            boundary_pts.append(p1 + (t / n) * (p2 - p1))
-    boundary_pts = np.array(boundary_pts)
+            add_edge(p1 + (t / n) * (p2 - p1), p1 + ((t + 1) / n) * (p2 - p1))
 
-    interior_pts = []
+    def ring(x, y, r, n, turn=0.0):
+        a = 2 * np.pi * (np.arange(n) + turn) / n
+        return np.column_stack([x + r * np.cos(a), y + r * np.sin(a)])
+
+    accepted = np.vstack([boundary_pts] + [ring(*h, n) for h, n in zip(holes, rims)])
+
+    # Candidate inside points with the spacing wanted there, finest first
+    candidates = []
+    for (x, y, r), n in zip(holes, rims):
+        space, k = 2 * np.pi * r / n, 1
+        rr = r + 0.9 * space
+        while space < 0.9 * step and rr < r + 6 * step:
+            count = max(8, int(round(2 * np.pi * rr / space)))
+            candidates += [(p[0], p[1], space) for p in ring(x, y, rr, count, 0.5 * (k % 2))]
+            space, k = min(space * 1.3, step), k + 1
+            rr += 0.9 * space
+    candidates.sort(key=lambda c: c[2])
     x = minx + step / 2
     while x < maxx:
         y = miny + step / 2
         while y < maxy:
-            # Points hugging an edge would create needle-shaped triangles
-            if _point_in_polygon(x, y, poly) and _edge_distance(x, y, poly) > 0.4 * step:
-                interior_pts.append([x, y])
+            candidates.append((x, y, step))
             y += step
         x += step
 
-    all_pts = np.vstack([boundary_pts, np.array(interior_pts)]) if interior_pts else boundary_pts
-    all_pts = np.unique(all_pts.round(decimals=9), axis=0)
+    for x, y, space in candidates:
+        if hole_gap((x, y)) < 0.4 * space or not _point_in_polygon(x, y, poly):
+            continue
+        near = min(_edge_distance(x, y, poly) / 0.4, float(np.min(np.hypot(*(accepted - (x, y)).T))) / 0.6)
+        if near > space:
+            accepted = np.vstack([accepted, (x, y)])
 
+    all_pts = np.unique(accepted.round(decimals=9), axis=0)
     if len(all_pts) < 3:
         raise ValueError('Not enough points to triangulate this shape')
-
     try:
         tri = Delaunay(all_pts)
     except QhullError:
         raise ValueError('Shape is degenerate — try a larger or less collinear outline')
 
+    finest = min([step] + [2 * np.pi * h[2] / n for h, n in zip(holes, rims)])
     valid = []
     for simplex in tri.simplices:
         a, b, c = all_pts[simplex]
-        centroid = (a + b + c) / 3.0
+        cx, cy = (a + b + c) / 3.0
         # Rounding can leave hair-thin triangles along slanted edges
-        if _triangle_area(a, b, c) < 1e-5 * step ** 2:
+        if _triangle_area(a, b, c) < 1e-5 * finest ** 2:
             continue
-        if _point_in_polygon(centroid[0], centroid[1], poly):
+        if any(np.hypot(cx - x, cy - y) < r * np.cos(np.pi / n) for (x, y, r), n in zip(holes, rims)):
+            continue
+        if _point_in_polygon(cx, cy, poly):
             valid.append(simplex)
 
     return all_pts, np.array(valid, dtype=int)
@@ -579,16 +682,23 @@ def _t6_B(gradL: np.ndarray, L) -> np.ndarray:
     return B
 
 
-def _place_nodes(place: dict, poly: np.ndarray, corners: np.ndarray) -> list:
-    """Corner-node indices lying on a shape edge (in order) or at a shape corner."""
-    i = int(place['index'])
-    if not 0 <= i < len(poly):
-        raise ValueError('A support or load is on an edge that no longer exists')
+def _place_nodes(place: dict, poly: np.ndarray, holes: list, corners: np.ndarray) -> list:
+    """Corner-node indices on an edge (in order), at a corner, or around a hole
+    rim (in order, with the first repeated at the end to close the loop)."""
+    i, kind = int(place['index']), place['kind']
+    if not 0 <= i < (len(holes) if kind == 'hole' else len(poly)):
+        raise ValueError('A support or load is on a place that no longer exists')
+    tol = 1e-6 * float(np.max(np.ptp(poly, axis=0)))
+    if kind == 'hole':
+        x, y, r = holes[i]
+        d = corners - (x, y)
+        on = np.where(np.abs(np.hypot(*d.T) - r) < tol)[0]
+        on = on[np.argsort(np.arctan2(d[on, 1], d[on, 0]))].tolist()
+        return on + on[:1]
     a = poly[i]
-    if place['kind'] == 'corner':
+    if kind == 'corner':
         return [int(np.argmin(np.hypot(*(corners - a).T)))]
     b = poly[(i + 1) % len(poly)]
-    tol = 1e-6 * float(np.max(np.ptp(poly, axis=0)))
     on = np.where(_segment_distance(corners, a, b) < tol)[0]
     return on[np.argsort((corners[on] - a) @ (b - a))].tolist()
 
@@ -596,6 +706,8 @@ def _place_nodes(place: dict, poly: np.ndarray, corners: np.ndarray) -> list:
 def _outward(place: dict, poly: np.ndarray) -> np.ndarray:
     """Unit vector pointing out of the shape at an edge or corner."""
     n, i = len(poly), int(place['index'])
+    if place['kind'] == 'hole':
+        return np.array([0.0, 1.0])  # no single direction
     if place['kind'] == 'corner':
         a = _outward({'kind': 'edge', 'index': (i - 1) % n}, poly)
         v = a + _outward({'kind': 'edge', 'index': i}, poly)
@@ -607,13 +719,16 @@ def _outward(place: dict, poly: np.ndarray) -> np.ndarray:
 
 def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: int = 16,
                        supports: list | None = None, loads: list | None = None,
-                       custom_loads: list | None = None) -> dict:
+                       custom_loads: list | None = None, holes: list | None = None,
+                       thickness: float = 1.0, density: float = 0.0, self_weight: bool = False) -> dict:
     """Solve a drawn outline with user-chosen supports and loads.
 
-    supports: {kind: 'edge'|'corner', index, type: 'fixed'|'sliding'}. A sliding
-    edge may move along itself but not across; a sliding corner rests on level
-    ground (free sideways). loads: {kind, index, fx, fy} in newtons for the
-    whole edge or corner. custom_loads (node forces) replace loads if given.
+    supports: {kind: 'edge'|'corner'|'hole', index, type: 'fixed'|'sliding'}. A
+    sliding edge may move along itself but not across; a sliding corner rests on
+    level ground (free sideways); a sliding hole turns around a pin. loads:
+    {kind, index, fx, fy} in newtons for the whole place, or {kind, index, push}
+    for an even pressure into the part adding up to push newtons. custom_loads
+    (node forces) replace loads if given. holes: [x, y, radius] in meters.
     """
     if len(points) < 3:
         raise ValueError('Need at least 3 points to form a shape')
@@ -622,10 +737,11 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
         raise ValueError('Polygon has zero area — points may be collinear')
     if not supports:
         raise ValueError('Hold the part somewhere: add at least one support')
-    if not loads and not custom_loads:
+    if not loads and not custom_loads and not self_weight:
         raise ValueError('Add at least one load')
 
-    corners, tris = triangulate_polygon(points, target_n=mesh_density)
+    holes = [tuple(map(float, h)) for h in holes or []]
+    corners, tris = triangulate_polygon(points, target_n=mesh_density, holes=holes)
     if len(tris) == 0:
         raise ValueError('Failed to generate a mesh — try a simpler or larger shape')
     nodes, conn, mids = _quadratic_mesh(corners, tris)
@@ -637,28 +753,32 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
     ke = np.zeros((len(conn), 12, 12))
     for L in ((2/3, 1/6, 1/6), (1/6, 2/3, 1/6), (1/6, 1/6, 2/3)):
         B = _t6_B(gradL, L)
-        ke += np.einsum('mji,jk,mkl,m->mil', B, D, B, area / 3)
+        ke += np.einsum('mji,jk,mkl,m->mil', B, D, B, area * thickness / 3)
     dofs = np.stack([2 * conn, 2 * conn + 1], axis=2).reshape(len(conn), 12)
     K = coo_matrix((ke.ravel(), (np.repeat(dofs, 12, axis=1).ravel(), np.tile(dofs, 12).ravel())),
                    shape=(n_dof, n_dof)).tocsr()
 
     # ── Supports: each held node is fixed, or left one direction to slide in ──
     slide: dict = {}
-    support_out = []
+    support_out, support_nodes = [], []
     for s in supports:
-        on = _place_nodes(s, poly, corners)
+        on = _place_nodes(s, poly, holes, corners)
         support_out.append({'kind': s['kind'], 'type': s['type'], 'nodes': on,
                             'outward': _outward(s, poly).tolist()})
-        held = on + [mids[k] for k in ((min(p), max(p)) for p in zip(on, on[1:])) if k in mids]
-        if s['type'] == 'fixed':
-            direction = None
-        elif s['kind'] == 'corner':
-            direction = np.array([1.0, 0.0])
-        else:
-            i = int(s['index'])
-            d = poly[(i + 1) % len(poly)] - poly[i]
-            direction = d / np.hypot(*d)
+        held = list(dict.fromkeys(on + [mids[k] for k in ((min(p), max(p)) for p in zip(on, on[1:])) if k in mids]))
+        support_nodes.append([n for n in held if n not in slide])
         for n in held:
+            if s['type'] == 'fixed':
+                direction = None
+            elif s['kind'] == 'corner':
+                direction = np.array([1.0, 0.0])
+            elif s['kind'] == 'hole':
+                d = nodes[n] - holes[int(s['index'])][:2]
+                direction = np.array([-d[1], d[0]]) / np.hypot(*d)
+            else:
+                i = int(s['index'])
+                d = poly[(i + 1) % len(poly)] - poly[i]
+                direction = d / np.hypot(*d)
             if n in slide and direction is not None and slide[n] is not None \
                     and abs(slide[n][0] * direction[1] - slide[n][1] * direction[0]) < 1e-9:
                 continue
@@ -685,22 +805,31 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
             F[2 * n]     += float(cl.get('fx', 0.0))
             F[2 * n + 1] += float(cl.get('fy', 0.0))
     else:
-        for ld in loads:
-            on = _place_nodes(ld, poly, corners)
-            f = np.array([float(ld.get('fx', 0.0)), float(ld.get('fy', 0.0))])
-            load_out.append({'kind': ld['kind'], 'nodes': on, 'fx': float(f[0]), 'fy': float(f[1]),
-                             'outward': _outward(ld, poly).tolist()})
+        for ld in loads or []:
+            on = _place_nodes(ld, poly, holes, corners)
+            push, out = ld.get('push'), _outward(ld, poly)
+            f = np.array([float(ld.get('fx', 0.0)), float(ld.get('fy', 0.0))]) if push is None else -push * out
+            load_out.append({'kind': ld['kind'], 'index': int(ld['index']), 'nodes': on, 'push': push,
+                             'fx': float(f[0]), 'fy': float(f[1]), 'outward': out.tolist()})
             if len(on) == 1:
                 F[2 * on[0]:2 * on[0] + 2] += f
                 continue
-            total = float(np.hypot(*(corners[on[-1]] - corners[on[0]])))
+            total = sum(float(np.hypot(*(corners[b] - corners[a]))) for a, b in zip(on, on[1:]))
             for a, b in zip(on, on[1:]):
                 share = f * float(np.hypot(*(corners[b] - corners[a]))) / total
+                if push is not None and ld['kind'] == 'hole':
+                    d = (corners[a] + corners[b]) / 2 - holes[int(ld['index'])][:2]
+                    share = np.hypot(*share) * d / np.hypot(*d)
                 m = mids.get((min(a, b), max(a, b)))
                 # An even pull on a quadratic side splits 1/6, 4/6, 1/6
                 parts = [(a, 1/2), (b, 1/2)] if m is None else [(a, 1/6), (m, 4/6), (b, 1/6)]
                 for n, w in parts:
                     F[2 * n:2 * n + 2] += share * w
+
+    if self_weight:
+        # The weight of a quadratic triangle is carried by its side nodes
+        for k in (3, 4, 5):
+            np.add.at(F, 2 * conn[:, k] + 1, -area * thickness * density * GRAVITY / 3)
 
     # ── Solve on the directions that are still free to move ──
     used = np.zeros(len(nodes), dtype=bool)
@@ -735,7 +864,9 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
     for k, L in enumerate(((1, 0, 0), (0, 1, 0), (0, 0, 1))):
         np.add.at(acc, conn[:, k], strain_at(L) @ D)
         np.add.at(cnt, conn[:, k], 1)
-    node_vm = von_mises(acc / np.maximum(cnt, 1)[:, None])
+    node_stress = acc / np.maximum(cnt, 1)[:, None]
+    node_vm = von_mises(node_stress)
+    R = (K @ U - F).reshape(-1, 2)
 
     Uc = U[:2 * n_corner].reshape(-1, 2)
     U_mag = np.hypot(*Uc.T)
@@ -759,5 +890,10 @@ def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: 
         'problem_type': 'custom',
         'load_type': 'custom' if custom_loads else 'point',
         'supports': support_out,
+        'node_stress': node_stress.tolist(),
+        'reactions': [_reaction(nodes, idx, R, kind=s['kind'], index=int(s['index']), type=s['type'])
+                      for s, idx in zip(supports, support_nodes) if idx],
+        'area': float(area.sum()),
+        'holes': [{'cx': x, 'cy': y, 'r': r} for x, y, r in holes],
         'loads': load_out,
     }

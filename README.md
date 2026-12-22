@@ -20,7 +20,11 @@ A browser-based 2D finite element analysis tool for real-time structural simulat
 - **Choose supports and loads** — click edges or corners to fix them, let them slide, or load them; split an edge to use only part of it
 - **Real-time stress analysis** — von Mises stress heatmap with smooth D3 contour rendering
 - **Crack propagation** — place a notch, watch progressive element failure animate step-by-step
-- **Material presets** — common engineering materials with preset yield strengths
+- **Holes** — cut round holes, set their size, and fix, pin or load them; the mesh gets finer around them
+- **Real part details** — thickness, density, weight, pressure loads and the part's own weight
+- **More results** — tension, compression, shear, directional stress, movement, and the force at each support
+- **Inspect** — animate the bending, or click the part to pin a reading
+- **Material presets** — ten common materials with typical stiffness, density and yield strength
 - **Export PDF report** — one-click report with mesh, stress plot, and analysis summary via jsPDF
 - **Save / load projects** — persist your geometry and results as a portable JSON file
 

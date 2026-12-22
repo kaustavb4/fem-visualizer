@@ -28,6 +28,9 @@ class FEMParams(BaseModel):
     problem_type: str = 'cantilever'
     load_type: str = 'point'
     custom_loads: list[CustomLoad] = []
+    thickness: float = Field(1.0, gt=0)
+    density: float = Field(0.0, ge=0)
+    self_weight: bool = False
 
 
 @app.post('/solve')
@@ -39,22 +42,27 @@ def solve(params: FEMParams):
 
 
 class ShapeSupport(BaseModel):
-    kind: Literal['edge', 'corner']
+    kind: Literal['edge', 'corner', 'hole']
     index: int
     type: Literal['fixed', 'sliding']
 
 
 class ShapeLoad(BaseModel):
-    kind: Literal['edge', 'corner']
+    kind: Literal['edge', 'corner', 'hole']
     index: int
     fx: float = 0.0
     fy: float = 0.0
+    push: float | None = None
 
 
 class CustomShapeParams(BaseModel):
     points: list[list[float]]
     supports: list[ShapeSupport] = []
     loads: list[ShapeLoad] = []
+    holes: list[tuple[float, float, float]] = []
+    thickness: float = Field(1.0, gt=0)
+    density: float = Field(0.0, ge=0)
+    self_weight: bool = False
     E: float = Field(200e9, gt=0)
     nu: float = Field(0.3, gt=0, lt=0.5)
     mesh_density: int = Field(16, ge=4, le=40)
@@ -83,6 +91,9 @@ class CrackStepParams(BaseModel):
     load_type: str = 'point'
     load_factor: float = Field(1.0, ge=0.0, le=2.0)
     excluded_elements: list[int] = []
+    thickness: float = Field(1.0, gt=0)
+    density: float = Field(0.0, ge=0)
+    self_weight: bool = False
 
 
 @app.post('/solve_crack_step')
@@ -96,6 +107,7 @@ def solve_crack_step(params: CrackStepParams):
             problem_type=params.problem_type,
             load_type=params.load_type,
             excluded_elements=params.excluded_elements,
+            thickness=params.thickness, density=params.density, self_weight=params.self_weight,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))

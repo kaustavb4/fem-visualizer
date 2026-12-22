@@ -6,18 +6,20 @@ import ConvergenceModal from './components/ConvergenceModal'
 import WelcomeModal from './components/WelcomeModal'
 import ResultsBar from './components/ResultsBar'
 import { Icon, Popover, Segmented, SliderRow, ToggleRow } from './components/ui'
-import { countConditions, defaultConditions, isHeld, splitEdge, toSolverConditions } from './shape'
+import { clearance, countConditions, defaultConditions, isHeld, removeHole, splitEdge, toSolverConditions } from './shape'
+import { RESULT_TYPES } from './results'
 import { PROBLEMS, matchMaterial, postJson, yieldPascals } from './problems'
 
 const SHAPE_SCALE = 120 // px per meter, used when converting drawn points to FEM coordinates
 const PICK_HINTS = {
   fixed: 'Click an edge or corner to hold it still.',
-  sliding: 'Click an edge to let it slide along itself, or a corner to rest it on level ground.',
-  load: 'Click the edges or corners the load acts on.',
+  sliding: 'Click an edge to let it slide along itself, a corner to rest it on level ground, or a hole to turn on a pin.',
+  load: 'Click the edges, corners or holes the load acts on.',
+  hole: 'Click inside the part to cut a hole. Click a hole to remove it.',
   split: 'Click an edge to add a corner there, so you can hold or load just part of it.',
 }
 const NO_LOADS    = [] // one shared empty list, so clearing twice doesn't trigger another solve
-const WELCOME_KEY = 'fem_visualizer_welcomed'
+const SKIP_START_KEY = 'fem_visualizer_skip_start'
 const THEME_KEY   = 'fem_visualizer_theme'
 
 // Exaggeration runs from 1 to 50,000, so its slider is logarithmic
@@ -53,7 +55,11 @@ function useTheme() {
 
 export default function App() {
   const [theme, toggleTheme]              = useTheme()
-  const [showWelcome, setShowWelcome]     = useState(() => !localStorage.getItem(WELCOME_KEY))
+  const [startAtLaunch, setStartAtLaunch] = useState(() => !localStorage.getItem(SKIP_START_KEY))
+  const [showWelcome, setShowWelcome]     = useState(startAtLaunch)
+  const [resultType, setResultType]       = useState('vm')
+  const [showReactions, setShowReactions] = useState(false)
+  const [animate, setAnimate]             = useState(false)
   const [notice, setNotice]               = useState(null)
   const [scaleToYield, setScaleToYield]   = useState(false)
   const [showPeaks, setShowPeaks]         = useState(true)
@@ -100,6 +106,7 @@ export default function App() {
   const [shapePoints, setShapePoints]     = useState([])
   const [shapeClosed, setShapeClosed]     = useState(false)
   const [conditions, setConditions]       = useState({}) // supports and loads, see shape.js
+  const [holes, setHoles]                 = useState([]) // { x, y, r } in canvas pixels
   const [pickTool, setPickTool]           = useState('fixed')
   const [loadDirection, setLoadDirection] = useState('down')
   const [customMeshData, setCustomMeshData] = useState(null)
@@ -183,7 +190,8 @@ export default function App() {
     setLoadType('point')
     setCustomLoads(NO_LOADS)
     // Switching models keeps the chosen material
-    const p = { ...PROBLEMS[pt].defaults, E: params.E, nu: params.nu }
+    const { E, nu, density, thickness, self_weight } = params
+    const p = { ...PROBLEMS[pt].defaults, E, nu, density, thickness, self_weight }
     setParams(p)
     solve(p, pt, 'point')
   }
@@ -222,6 +230,7 @@ export default function App() {
     setShapePoints([])
     setShapeClosed(false)
     setConditions({})
+    setHoles([])
     setPickTool('fixed')
     setCustomMeshData(null)
     setCustomError(null)
@@ -235,7 +244,7 @@ export default function App() {
   // Each point placed or shape-close action records a {points, closed}
   // snapshot of the *previous* state so it can be restored later.
   const pushShapeHistory = () => {
-    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed, conditions }])
+    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed, conditions, holes }])
     setShapeFuture([])
   }
 
@@ -263,6 +272,23 @@ export default function App() {
     setConditions(next.conditions)
   }
 
+  // New holes are 200 mm across, or smaller where there is less room
+  const addHole = ([x, y]) => {
+    const r = Math.min(0.1 * SHAPE_SCALE, clearance(shapePoints, holes, x, y) * 0.6)
+    if (r < 0.01 * SHAPE_SCALE) return
+    pushShapeHistory()
+    setHoles([...holes, { x, y, r }])
+  }
+
+  const deleteHole = (index) => {
+    pushShapeHistory()
+    const next = removeHole(holes, conditions, index)
+    setHoles(next.holes)
+    setConditions(next.conditions)
+  }
+
+  const resizeHole = (index, r) => setHoles((hs) => hs.map((h, i) => (i === index ? { ...h, r } : h)))
+
   // Custom loads belong to one mesh, which editing the shape replaces
   const editShape = () => {
     if (loadType === 'custom') changeLoadType('point')
@@ -274,21 +300,35 @@ export default function App() {
     if (shapeHistory.length === 0) return
     const prev = shapeHistory[shapeHistory.length - 1]
     setShapeHistory((h) => h.slice(0, -1))
-    setShapeFuture((f) => [{ points: shapePoints, closed: shapeClosed, conditions }, ...f])
+    setShapeFuture((f) => [{ points: shapePoints, closed: shapeClosed, conditions, holes }, ...f])
     setShapePoints(prev.points)
     setShapeClosed(prev.closed)
     setConditions(prev.conditions)
+    setHoles(prev.holes)
   }
 
   const redoShapePoint = () => {
     if (shapeFuture.length === 0) return
     const next = shapeFuture[0]
     setShapeFuture((f) => f.slice(1))
-    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed, conditions }])
+    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed, conditions, holes }])
     setShapePoints(next.points)
     setShapeClosed(next.closed)
     setConditions(next.conditions)
+    setHoles(next.holes)
   }
+
+  // Everything the solver needs about the drawing, apart from mesh density
+  const shapeBody = (H) => ({
+    points: shapePoints.map(([x, y]) => [x / SHAPE_SCALE, (H - y) / SHAPE_SCALE]),
+    holes: holes.map(({ x, y, r }) => [x / SHAPE_SCALE, (H - y) / SHAPE_SCALE, r / SHAPE_SCALE]),
+    E: params.E,
+    nu: params.nu,
+    thickness: params.thickness,
+    density: params.density,
+    self_weight: params.self_weight,
+    ...toSolverConditions(conditions, Math.abs(params.load), loadDirection),
+  })
 
   const solveCustomShape = async () => {
     if (!shapeClosed || shapePoints.length < 3) return
@@ -302,18 +342,15 @@ export default function App() {
     setCustomLoading(true)
     setCustomError(null)
     try {
-      const femPoints = shapePoints.map(([x, y]) => [x / SHAPE_SCALE, (H - y) / SHAPE_SCALE])
+      const body = shapeBody(H)
       const data = await postJson('/solve_custom', {
-        points: femPoints,
-        E: params.E,
-        nu: params.nu,
-        ...toSolverConditions(conditions, Math.abs(params.load), loadDirection),
+        ...body,
         mesh_density: meshDensity,
         custom_loads: loadsPayload,
       })
       if (id !== solveIdRef.current) return
       setCustomMeshData(data)
-      const ys = femPoints.map((p) => p[1])
+      const ys = body.points.map((p) => p[1])
       autoScale(Math.max(...ys) - Math.min(...ys), data)
     } catch (e) {
       if (id === solveIdRef.current) setCustomError(e.message)
@@ -330,7 +367,7 @@ export default function App() {
     if (mode !== 'draw' || !customMeshData || (loadType === 'custom' && customLoads.length === 0)) return
     const t = setTimeout(() => solveCustomShape(), 350)
     return () => clearTimeout(t)
-  }, [mode, params.E, params.nu, params.load, loadDirection, meshDensity, loadType, customLoads])
+  }, [mode, params.E, params.nu, params.thickness, params.density, params.self_weight, holes, params.load, loadDirection, meshDensity, loadType, customLoads])
 
   useEffect(() => { propSpeedRef.current = propSpeed }, [propSpeed])
 
@@ -480,6 +517,7 @@ export default function App() {
       shapePoints,
       shapeClosed,
       conditions,
+      holes,
       loadDirection,
       canvasHeightPx,
       meshDensity,
@@ -504,7 +542,13 @@ export default function App() {
       try {
         const p = JSON.parse(ev.target.result)
         if (p.version !== 1) throw new Error('unsupported')
-        const nextParams = p.params ?? params
+        // Files from before thickness could be set were solved 1 m thick
+        const nextParams = {
+          thickness: 1,
+          density: matchMaterial(p.params ?? params)?.density ?? 7850,
+          self_weight: false,
+          ...(p.params ?? params),
+        }
         const nextLoads  = p.customLoads?.length ? p.customLoads : NO_LOADS
         loadsKeyRef.current = geometryKey(nextParams, p.meshDensity ?? meshDensity)
         clearCrack()
@@ -515,6 +559,7 @@ export default function App() {
         setParams(nextParams)
         if (Array.isArray(p.shapePoints))         setShapePoints(p.shapePoints)
         if (typeof p.shapeClosed === 'boolean')   setShapeClosed(p.shapeClosed)
+        setHoles(p.holes ?? [])
         // Files saved before supports could be chosen get the usual ones
         setConditions(p.conditions ?? (p.shapeClosed ? defaultConditions(p.shapePoints) : {}))
         setLoadDirection(p.loadDirection ?? (nextParams.load > 0 ? 'up' : 'down'))
@@ -539,9 +584,7 @@ export default function App() {
   // Same conversion solveCustomShape() uses — recomputed for the
   // convergence study so it can re-mesh the same drawn shape at other
   // densities without disturbing the currently-displayed solve.
-  const femPointsForConvergence = mode === 'draw' && canvasHeightPx != null
-    ? shapePoints.map(([x, y]) => [x / SHAPE_SCALE, (canvasHeightPx - y) / SHAPE_SCALE])
-    : null
+  const convergenceShape = mode === 'draw' && canvasHeightPx != null ? shapeBody(canvasHeightPx) : null
 
   // During playback the load label shows the force at that step
   const stepFactor = propSteps[propStepIdx]?.loadFactor ?? 1
@@ -552,8 +595,8 @@ export default function App() {
   const busy       = isDraw ? customLoading : loading
   const missing    = !shapeClosed ? null
     : !countConditions(conditions, 'fixed') && !countConditions(conditions, 'sliding') ? 'Hold the part somewhere first.'
-      : !isHeld(shapePoints, conditions) ? 'The part can still slide or spin. Add another support.'
-        : !countConditions(conditions, 'load') ? 'Choose where the load acts.'
+      : !isHeld(shapePoints, holes, conditions) ? 'The part can still slide or spin. Add another support.'
+        : !countConditions(conditions, 'load') && !params.self_weight ? 'Choose where the load acts.'
           : null
   const problem    = isDraw ? customError : error
   const retry      = isDraw ? solveCustomShape : () => solve(params, problemType, loadType)
@@ -561,12 +604,20 @@ export default function App() {
 
   const viewerProps = {
     viewMode, dispScale, params, yieldStrength, theme, showPeaks, showVectors, vectorDensity,
-    showOriginal, scaleToYield: mode === 'crack' ? propSteps.length > 0 : scaleToYield,
+    showOriginal, resultType, showReactions, animate: animate && ['stress', 'deformed'].includes(viewMode),
+    scaleToYield: mode === 'crack' ? propSteps.length > 0 : scaleToYield,
   }
 
-  const closeWelcome = () => {
-    localStorage.setItem(WELCOME_KEY, '1')
+  const changeStartAtLaunch = (on) => {
+    if (on) localStorage.removeItem(SKIP_START_KEY)
+    else localStorage.setItem(SKIP_START_KEY, '1')
+    setStartAtLaunch(on)
+  }
+
+  const chooseStart = (choice) => {
     setShowWelcome(false)
+    if (choice === 'open') fileInputRef.current?.click()
+    else switchMode({ models: 'preset', draw: 'draw', crack: 'crack' }[choice])
   }
 
   const exportFile = async (kind) => {
@@ -600,7 +651,7 @@ export default function App() {
             title={theme === 'dark' ? 'Use light appearance' : 'Use dark appearance'}>
             <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
           </button>
-          <button className="btn btn-icon" onClick={() => setShowWelcome(true)} aria-label="Help" title="Help">
+          <button className="btn btn-icon" onClick={() => setShowWelcome(true)} aria-label="Start screen" title="Start screen">
             <Icon name="help" />
           </button>
           <Popover label="Export" className="btn" button={<><Icon name="share" size={16} /><span className="btn-text">Export</span></>}>
@@ -625,6 +676,7 @@ export default function App() {
                     { id: 'fixed', label: 'Fixed', title: 'Cannot move at all, like a welded or bolted face' },
                     { id: 'sliding', label: 'Sliding', title: 'Can slide along the surface but not through it' },
                     { id: 'load', label: 'Load', title: 'Where the force is applied' },
+                    { id: 'hole', label: 'Hole', title: 'Cut a round hole' },
                     { id: 'split', label: 'Split edge', title: 'Add a corner to hold or load only part of an edge' },
                   ]} />
               ) : <strong className="viewbar-title">Draw the outline</strong>}
@@ -641,11 +693,18 @@ export default function App() {
                   { id: 'safety', label: 'Safety', title: 'How far each area is from yielding' },
                   { id: 'undeformed', label: 'Mesh', title: 'The elements used in the calculation' },
                 ]} />
+              {['stress', 'deformed'].includes(viewMode) && mode !== 'crack' && (
+                <select aria-label="Result to show" value={resultType} onChange={(e) => setResultType(e.target.value)}
+                  title={RESULT_TYPES.find((t) => t.id === resultType).title}>
+                  {RESULT_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+                </select>
+              )}
               {busy && <span className="busy" role="status"><span className="spinner" />Updating</span>}
               <div className="viewbar-actions">
-                {viewMode === 'stress' && mode !== 'crack' && !comparing && (
-                  <button className="btn btn-icon" onClick={() => meshViewerRef.current?.replay()} aria-label="Replay animation" title="Replay animation">
-                    <Icon name="replay" />
+                {['stress', 'deformed'].includes(viewMode) && mode !== 'crack' && (
+                  <button className="btn btn-icon" aria-pressed={animate} onClick={() => setAnimate(!animate)}
+                    aria-label={animate ? 'Stop animation' : 'Animate bending'} title={animate ? 'Stop animation' : 'Animate bending'}>
+                    <Icon name={animate ? 'stop' : 'play'} />
                   </button>
                 )}
                 <button className="btn btn-icon" onClick={() => meshViewerRef.current?.resetView()} aria-label="Zoom to fit" title="Zoom to fit">
@@ -658,6 +717,7 @@ export default function App() {
                   <ToggleRow label="Peak labels" checked={showPeaks} onChange={setShowPeaks} />
                   {mode !== 'crack' && (
                     <>
+                      <ToggleRow label="Support forces" checked={showReactions} onChange={setShowReactions} />
                       <ToggleRow label="Color up to yield strength" checked={scaleToYield} onChange={setScaleToYield}
                         disabled={!yieldPascals(yieldStrength)} title="Keeps colors comparable when you change the load" />
                       <ToggleRow label="Stress direction arrows" checked={showVectors} onChange={setShowVectors} />
@@ -704,6 +764,9 @@ export default function App() {
                   loadDirection={loadDirection}
                   onPick={pickPlace}
                   onSplit={splitShapeEdge}
+                  holes={holes}
+                  onAddHole={addHole}
+                  onRemoveHole={deleteHole}
                 />
                 {shapePoints.length > 0 && (
                   <div className="draw-bar">
@@ -773,6 +836,7 @@ export default function App() {
           meshDensity={meshDensity} setMeshDensity={setMeshDensity}
           snapToGrid={snapToGrid} setSnapToGrid={setSnapToGrid}
           shapePoints={shapePoints} onEditShape={editShape}
+          holes={shapeClosed ? holes : []} onResizeHole={resizeHole} onRemoveHole={deleteHole}
           conditions={shapeClosed ? conditions : {}} loadDirection={loadDirection} setLoadDirection={setLoadDirection} onResetShape={resetShape}
           onOpenConvergence={() => setShowConvergence(true)}
           crackElemIdx={crackElemIdx} onClearCrack={clearCrack}
@@ -785,12 +849,12 @@ export default function App() {
 
       {showConvergence && (
         <ConvergenceModal mode={mode} problemType={problemType} params={params} loadType={loadType}
-          shape={femPointsForConvergence && {
-            points: femPointsForConvergence,
-            ...toSolverConditions(conditions, Math.abs(params.load), loadDirection),
-          }} meshDensity={meshDensity} onClose={() => setShowConvergence(false)} />
+          shape={convergenceShape} meshDensity={meshDensity} onClose={() => setShowConvergence(false)} />
       )}
-      {showWelcome && <WelcomeModal onClose={closeWelcome} />}
+      {showWelcome && (
+        <WelcomeModal showAtLaunch={startAtLaunch} onShowAtLaunch={changeStartAtLaunch}
+          onChoose={chooseStart} onClose={() => setShowWelcome(false)} />
+      )}
     </div>
   )
 }

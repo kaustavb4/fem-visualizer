@@ -1,6 +1,7 @@
 // A drawn part is a closed outline of canvas points (pixels, y down).
 // Conditions say how each edge or corner is held or loaded, keyed
 // 'edge:0' (from point 0 to point 1) or 'corner:0':
+// Holes are { x, y, r } and can be held or loaded too, as 'hole:0'.
 //   { 'edge:3': 'fixed', 'corner:1': 'sliding', 'edge:1': 'load' }
 
 export const LOAD_DIRECTIONS = { down: [0, -1], up: [0, 1], left: [-1, 0], right: [1, 0] }
@@ -15,6 +16,7 @@ export const edgeEnds = (points, i) => [points[i], points[(i + 1) % points.lengt
 // Unit vector pointing out of the part, in canvas coordinates
 export function outwardNormal(points, { kind, index }) {
   const n = points.length
+  if (kind === 'hole') return [0, 1]
   if (kind === 'corner') {
     const a = outwardNormal(points, { kind: 'edge', index: (index + n - 1) % n })
     const b = outwardNormal(points, { kind: 'edge', index })
@@ -44,12 +46,20 @@ export const countConditions = (conditions, type) => Object.values(conditions).f
 
 // A flat part can shift two ways and spin. It is held only if the supports
 // block all three, so look for three independent restraints.
-export function isHeld(points, conditions) {
+export function isHeld(points, holes, conditions) {
   const rows = []
   const block = ([x, y], [nx, ny]) => rows.push([nx, ny, (x * ny - y * nx) / 100])
   for (const [key, type] of Object.entries(conditions)) {
     if (type === 'load') continue
     const place = parseKey(key)
+    if (place.kind === 'hole') {
+      // A pin stops shifting but not turning; a fixed rim stops both
+      const { x, y, r } = holes[place.index]
+      block([x, y], [1, 0])
+      block([x, y], [0, 1])
+      if (type === 'fixed') block([x + Math.max(r, 20), y], [0, 1])
+      continue
+    }
     const at = place.kind === 'edge' ? edgeEnds(points, place.index) : [points[place.index]]
     const normals = type === 'fixed' ? [[1, 0], [0, 1]]
       : [place.kind === 'edge' ? outwardNormal(points, place) : [0, 1]]
@@ -66,7 +76,9 @@ export function splitEdge(points, conditions, index, point) {
   const next = {}
   for (const [key, type] of Object.entries(conditions)) {
     const place = parseKey(key)
-    if (place.kind === 'edge' && place.index === index) {
+    if (place.kind === 'hole') {
+      next[key] = type
+    } else if (place.kind === 'edge' && place.index === index) {
       if (type !== 'load') {
         next[`edge:${index}`] = type
         next[`edge:${index + 1}`] = type
@@ -78,12 +90,38 @@ export function splitEdge(points, conditions, index, point) {
   return { points: [...points.slice(0, index + 1), point, ...points.slice(index + 1)], conditions: next }
 }
 
+// Room between a point and the nearest edge or other hole; negative outside
+export function clearance(points, holes, x, y, skip = -1) {
+  let inside = false
+  let gap = Infinity
+  points.forEach((a, i) => {
+    const b = points[(i + 1) % points.length]
+    if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside
+    const d = [b[0] - a[0], b[1] - a[1]]
+    const t = Math.max(0, Math.min(1, ((x - a[0]) * d[0] + (y - a[1]) * d[1]) / (d[0] ** 2 + d[1] ** 2 || 1)))
+    gap = Math.min(gap, Math.hypot(x - a[0] - t * d[0], y - a[1] - t * d[1]))
+  })
+  holes.forEach((h, i) => { if (i !== skip) gap = Math.min(gap, Math.hypot(x - h.x, y - h.y) - h.r) })
+  return inside ? gap : -1
+}
+
+export function removeHole(holes, conditions, index) {
+  const next = {}
+  for (const [key, type] of Object.entries(conditions)) {
+    const place = parseKey(key)
+    if (place.kind !== 'hole') next[key] = type
+    else if (place.index !== index) next[`hole:${place.index > index ? place.index - 1 : place.index}`] = type
+  }
+  return { holes: holes.filter((_, i) => i !== index), conditions: next }
+}
+
 export function toSolverConditions(conditions, newtons, direction) {
-  const [dx, dy] = LOAD_DIRECTIONS[direction]
+  const [dx, dy] = LOAD_DIRECTIONS[direction] ?? [0, 0]
   const places = Object.entries(conditions).map(([key, type]) => ({ ...parseKey(key), type }))
   return {
     supports: places.filter((p) => p.type !== 'load'),
     loads: places.filter((p) => p.type === 'load')
-      .map(({ kind, index }) => ({ kind, index, fx: dx * newtons, fy: dy * newtons })),
+      .map(({ kind, index }) => (direction === 'into'
+        ? { kind, index, push: newtons } : { kind, index, fx: dx * newtons, fy: dy * newtons })),
   }
 }
