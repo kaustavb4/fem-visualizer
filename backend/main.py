@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -36,11 +38,25 @@ def solve(params: FEMParams):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+class ShapeSupport(BaseModel):
+    kind: Literal['edge', 'corner']
+    index: int
+    type: Literal['fixed', 'sliding']
+
+
+class ShapeLoad(BaseModel):
+    kind: Literal['edge', 'corner']
+    index: int
+    fx: float = 0.0
+    fy: float = 0.0
+
+
 class CustomShapeParams(BaseModel):
     points: list[list[float]]
+    supports: list[ShapeSupport] = []
+    loads: list[ShapeLoad] = []
     E: float = Field(200e9, gt=0)
     nu: float = Field(0.3, gt=0, lt=0.5)
-    load: float = -10_000.0
     mesh_density: int = Field(16, ge=4, le=40)
     custom_loads: list[CustomLoad] = []
 
@@ -49,6 +65,8 @@ class CustomShapeParams(BaseModel):
 def solve_custom(params: CustomShapeParams):
     try:
         return solve_custom_shape(**params.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 

@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import * as d3 from 'd3'
 import { Icon } from './ui'
+import { LOAD_DIRECTIONS, edgeEnds, outwardNormal, parseKey } from '../shape'
 
 const SNAP_RADIUS = 14
 const GRID_PX     = 24 // grid pitch at 100% zoom; the background scales with it
@@ -8,6 +9,7 @@ const GRID_PX     = 24 // grid pitch at 100% zoom; the background scales with it
 export default function ShapeCanvas({
   points, closed, onAddPoint, onClose, containerRef, snapEnabled, pxPerMeter,
   onUndo, onRedo, canUndo, canRedo,
+  conditions, tool, loadDirection, onPick, onSplit,
 }) {
   const [cursor, setCursor] = useState(null)
   const [nearFirst, setNearFirst] = useState(false)
@@ -93,12 +95,56 @@ export default function ShapeCanvas({
     }
   }
 
+  // Normal size if the whole outline is visible that way, otherwise shrunk to fit
+  const fitTransform = () => {
+    const { clientWidth: w, clientHeight: h } = svgElRef.current
+    const [x0, x1] = d3.extent(points, (p) => p[0])
+    const [y0, y1] = d3.extent(points, (p) => p[1])
+    if (points.length === 0 || (x0 >= 0 && y0 >= 0 && x1 <= w && y1 <= h)) return d3.zoomIdentity
+    const pad = 60
+    const k = Math.max(0.4, Math.min(1, (w - pad * 2) / (x1 - x0 || 1), (h - pad * 2) / (y1 - y0 || 1)))
+    return d3.zoomIdentity.translate(w / 2 - (k * (x0 + x1)) / 2, h / 2 - (k * (y0 + y1)) / 2).scale(k)
+  }
+
   const resetView = () => {
     if (!svgElRef.current || !zoomBehaviorRef.current) return
     d3.select(svgElRef.current)
       .transition().duration(300)
-      .call(zoomBehaviorRef.current.transform, d3.zoomIdentity)
+      .call(zoomBehaviorRef.current.transform, fitTransform())
   }
+
+  // A finished shape that was opened from a file or drawn in a larger window
+  useEffect(() => {
+    if (closed) d3.select(svgElRef.current).call(zoomBehaviorRef.current.transform, fitTransform())
+  }, [])
+
+  // A keyboard click has no position, so it splits the edge in the middle
+  const pickEdge = (e, i) => {
+    if (tool !== 'split') { onPick(`edge:${i}`); return }
+    const [a, b] = edgeEnds(points, i)
+    const d = [b[0] - a[0], b[1] - a[1]]
+    const len = Math.hypot(...d)
+    let along = len / 2
+    if (e.type === 'click') {
+      const p = getLocalPoint(e)
+      along = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len
+      if (snapEnabled) along = Math.round(along / GRID_PX) * GRID_PX
+    }
+    if (along < 4 || along > len - 4) return
+    onSplit(i, [a[0] + (d[0] * along) / len, a[1] + (d[1] * along) / len])
+  }
+
+  const pickProps = (name, type, onActivate) => ({
+    tabIndex: 0,
+    role: 'button',
+    'aria-label': `${name}: ${type === 'load' ? 'loaded' : type ?? 'free'}`,
+    onClick: onActivate,
+    onKeyDown: (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return
+      e.preventDefault()
+      onActivate(e)
+    },
+  })
 
   const grid = GRID_PX * transform.k
   const gridStyle = {
@@ -115,9 +161,8 @@ export default function ShapeCanvas({
     <>
       <svg
         ref={svgElRef}
-        className="shape-canvas"
+        className={`shape-canvas${closed ? ' is-closed' : ''}`}
         style={gridStyle}
-        role="img"
         aria-label="Drawing area"
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
@@ -126,7 +171,23 @@ export default function ShapeCanvas({
       >
         <g transform={transform.toString()}>
           {closed ? (
-            <polygon points={polyStr} className="shape-poly-closed" vectorEffect="non-scaling-stroke" />
+            <>
+              <polygon points={polyStr} className="shape-poly-closed" vectorEffect="non-scaling-stroke" />
+              {Object.entries(conditions).map(([key, type]) => (
+                <ConditionMark key={key} place={parseKey(key)} type={type} points={points}
+                  direction={loadDirection} px={1 / transform.k} />
+              ))}
+              {points.map((_, i) => {
+                const [a, b] = edgeEnds(points, i)
+                const type = conditions[`edge:${i}`]
+                return (
+                  <line key={i} x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]}
+                    className={`pick-edge${type ? ` is-${type}` : ''}`} vectorEffect="non-scaling-stroke"
+                    {...pickProps(`Edge ${i + 1}, ${(Math.hypot(b[0] - a[0], b[1] - a[1]) / pxPerMeter).toFixed(2)} m`, type,
+                      (e) => pickEdge(e, i))} />
+                )
+              })}
+            </>
           ) : (
             <>
               {points.length > 1 && (
@@ -151,9 +212,13 @@ export default function ShapeCanvas({
             />
           )}
 
-          {points.map(([x, y], i) => (
+          {points.map(([x, y], i) => (closed && tool !== 'split' ? (
+            <circle key={i} cx={x} cy={y} r={7 / transform.k} vectorEffect="non-scaling-stroke"
+              className={`pick-corner${conditions[`corner:${i}`] ? ` is-${conditions[`corner:${i}`]}` : ''}`}
+              {...pickProps(`Corner ${i + 1}`, conditions[`corner:${i}`], () => onPick(`corner:${i}`))} />
+          ) : (
             <circle key={i} cx={x} cy={y} r={4} className="shape-point" vectorEffect="non-scaling-stroke" />
-          ))}
+          )))}
 
           {length > 0.01 && (
             <text className="shape-length" x={(last[0] + tip[0]) / 2} y={(last[1] + tip[1]) / 2 - 10 / transform.k}
@@ -193,5 +258,75 @@ export default function ShapeCanvas({
         </button>
       </div>
     </>
+  )
+}
+
+// Standard engineering symbols, drawn on the outside of the part.
+// px = one screen pixel in drawing units, so symbols keep their size.
+function ConditionMark({ place, type, points, direction, px }) {
+  const isEdge = place.kind === 'edge'
+  const [a, b] = isEdge ? edgeEnds(points, place.index) : [points[place.index], points[place.index]]
+  const out = outwardNormal(points, place)
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1])
+  const at = (t, off = 0) => [a[0] + (b[0] - a[0]) * t + out[0] * off * px, a[1] + (b[1] - a[1]) * t + out[1] * off * px]
+  const spaced = (gap, min) => {
+    const n = Math.max(min, Math.round(len / (gap * px)))
+    return Array.from({ length: n }, (_, i) => (i + 0.5) / n)
+  }
+
+  if (type === 'load') {
+    const [dx, dyUp] = LOAD_DIRECTIONS[direction]
+    const dy = -dyUp
+    const pulling = dx * out[0] + dy * out[1] > 0.01
+    // A load running along the edge sits beside it so the arrows stay readable
+    const beside = isEdge && Math.abs(dx * out[0] + dy * out[1]) < 0.3 ? 10 : 0
+    const arrows = isEdge ? spaced(beside ? 48 : 36, beside ? 1 : 2) : [0]
+    return (
+      <g className="mark mark-load">
+        {arrows.map((t) => {
+          const p = at(t, beside)
+          const tip = beside ? [p[0] + dx * 17 * px, p[1] + dy * 17 * px] : pulling ? [p[0] + dx * 40 * px, p[1] + dy * 40 * px] : [p[0] - dx * 5 * px, p[1] - dy * 5 * px]
+          const tail = [tip[0] - dx * 34 * px, tip[1] - dy * 34 * px]
+          const wing = (s) => [tip[0] - (dx * 9 - dy * s * 5) * px, tip[1] - (dy * 9 + dx * s * 5) * px]
+          return <path key={t} d={`M${tail}L${tip}M${wing(1)}L${tip}L${wing(-1)}`} vectorEffect="non-scaling-stroke" />
+        })}
+      </g>
+    )
+  }
+
+  if (!isEdge) {
+    const s = out[1] < -0.01 ? -1 : 1
+    const [x, y] = a
+    const base = y + s * 18 * px
+    return (
+      <g className="mark">
+        <path vectorEffect="non-scaling-stroke" className={type === 'fixed' ? 'mark-solid' : ''}
+          d={`M${x},${y + s * 5 * px}L${x - 9 * px},${base}H${x + 9 * px}Z`} />
+        {type === 'sliding' && [-5, 5].map((dx) => (
+          <circle key={dx} cx={x + dx * px} cy={base + s * 4 * px} r={3 * px} vectorEffect="non-scaling-stroke" />
+        ))}
+      </g>
+    )
+  }
+
+  const tangent = [(b[0] - a[0]) / len, (b[1] - a[1]) / len]
+  return (
+    <g className="mark">
+      {type === 'fixed'
+        ? spaced(11, 3).map((t) => {
+          const [x, y] = at(t, 3)
+          return <path key={t} vectorEffect="non-scaling-stroke"
+            d={`M${x},${y}l${(out[0] * 9 - tangent[0] * 7) * px},${(out[1] * 9 - tangent[1] * 7) * px}`} />
+        })
+        : (
+          <>
+            {spaced(20, 2).map((t) => {
+              const [x, y] = at(t, 8)
+              return <circle key={t} cx={x} cy={y} r={4 * px} vectorEffect="non-scaling-stroke" />
+            })}
+            <path d={`M${at(0, 14)}L${at(1, 14)}`} vectorEffect="non-scaling-stroke" />
+          </>
+        )}
+    </g>
   )
 }

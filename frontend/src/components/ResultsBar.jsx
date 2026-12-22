@@ -28,7 +28,7 @@ export default function ResultsBar({ meshData, yieldStrength }) {
         <div title="Yield strength divided by peak stress. Above 1.5 is a common target.">
           <dt>Safety factor</dt><dd>{factor === null ? '–' : fmtFactor(factor)}</dd>
         </div>
-        <div title={`${meshData.nodes.length} nodes, ${meshData.nodes.length * 2} degrees of freedom`}>
+        <div title={`${meshData.nodes.length} nodes, ${meshData.dofs ?? meshData.nodes.length * 2} degrees of freedom`}>
           <dt>{over > 0 ? 'Elements over yield' : 'Elements'}</dt>
           <dd>{over > 0 ? `${over} of ${meshData.elements.length}` : meshData.elements.length.toLocaleString('en-US')}</dd>
         </div>

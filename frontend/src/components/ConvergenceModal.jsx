@@ -29,7 +29,7 @@ function computeLevels(mode, params, meshDensity) {
 }
 
 export default function ConvergenceModal({
-  mode, problemType, params, loadType, femPoints, meshDensity, onClose,
+  mode, problemType, params, loadType, shape, meshDensity, onClose,
 }) {
   const [status, setStatus]     = useState('loading') // 'loading' | 'done' | 'error'
   const [points, setPoints]     = useState([])
@@ -44,7 +44,7 @@ export default function ConvergenceModal({
       const isDraw = mode === 'draw'
       const data = isDraw
         ? await postJson('/solve_custom', {
-            points: femPoints, E: params.E, nu: params.nu, load: params.load, mesh_density: lvl.meshDensity,
+            ...shape, E: params.E, nu: params.nu, mesh_density: lvl.meshDensity,
           })
         : await postJson('/solve', {
             ...params, nx: lvl.nx, ny: lvl.ny, problem_type: problemType, load_type: loadType,
@@ -56,7 +56,7 @@ export default function ConvergenceModal({
       setStatus('loading')
       setErrorMsg(null)
 
-      if (mode === 'draw' && !femPoints) {
+      if (mode === 'draw' && !shape) {
         setStatus('error')
         setErrorMsg('Analyze your shape first, then check its mesh.')
         return

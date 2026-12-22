@@ -4,7 +4,7 @@ import { NumberRow } from './ui'
 import { PROBLEMS, RECT_BEAMS, fmtDisp, fmtForce, fmtStress, matchMaterial, yieldPascals } from '../problems'
 
 // top/bottom leave room for the callouts, right for the color legend
-const M_FULL    = { top: 92, right: 124, bottom: 92, left: 48 }
+const M_FULL    = { top: 92, right: 124, bottom: 116, left: 48 }
 const M_COMPACT = { top: 56, right: 78, bottom: 44, left: 32 }
 
 // The drawing is exported as a standalone image, so it uses literal colors
@@ -22,6 +22,9 @@ const PALETTES = {
   },
 }
 const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
+
+const loadDirectionName = ({ fx, fy }) => (Math.abs(fx) > Math.abs(fy)
+  ? (fx > 0 ? 'Right' : 'Left') : (fy > 0 ? 'Up' : 'Down'))
 
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
@@ -271,13 +274,18 @@ const MeshViewer = forwardRef(function MeshViewer({
       ["Young's Modulus (E)",   `${(params.E / 1e9).toFixed(1)} GPa`],
       ['Poisson\'s Ratio',  params.nu.toFixed(2)],
       ...(isCustomShape ? [
-        ['Mesh', `${meshData.nodes.length} nodes · ${meshData.elements.length} elements`],
+        ['Mesh', `${meshData.elements.length} six-node triangles`],
+        ['Supports', meshData.supports.map((s) => `${s.type} ${s.kind}`).join(', ')],
+        ['Load Direction', meshData.loads.length ? loadDirectionName(meshData.loads[0]) : 'Placed by hand'],
       ] : [
         ['Width',  `${params.width.toFixed(2)} m`],
         ['Height', `${params.height.toFixed(2)} m`],
         ['Mesh',   `${meshData.nx}×${meshData.ny} Q4 elements`],
       ]),
-      ['Load Magnitude', `${params.load.toLocaleString()} N`],
+      ['Load Magnitude', isCustomShape
+        ? meshData.loads.length ? `${Math.hypot(meshData.loads[0].fx, meshData.loads[0].fy).toLocaleString()} N on ${meshData.loads.length} place(s)`
+          : `${(customLoads || []).length} custom load(s)`
+        : `${params.load.toLocaleString()} N`],
       ['Load Type',      ltLabel],
     ]
     y = drawTable(['Parameter', 'Value'], paramRows, MARGIN, y, [72, 106])
@@ -295,7 +303,7 @@ const MeshViewer = forwardRef(function MeshViewer({
       ['Max Von Mises Stress',  `${(meshData.max_von_mises / 1e6).toPrecision(4)} MPa`],
       ['Nodes',                 meshData.nodes.length.toLocaleString()],
       ['Elements',              meshData.elements.length.toLocaleString()],
-      ['Degrees of Freedom',    (meshData.nodes.length * 2).toLocaleString()],
+      ['Degrees of Freedom',    (meshData.dofs ?? meshData.nodes.length * 2).toLocaleString()],
     ]
     y = drawTable(['Metric', 'Value'], resultRows, MARGIN, y, [72, 106])
     y += 10
@@ -359,7 +367,7 @@ const MeshViewer = forwardRef(function MeshViewer({
       von_mises, node_vm, strain_mag, stresses,
       max_von_mises, max_displacement,
       max_disp_node_idx, max_vm_node_idx,
-      problem_type, hole, load_type, fixed_nodes, load_nodes,
+      problem_type, hole, load_type, supports, loads,
     } = meshData
 
     const isCustom = problem_type === 'custom'
@@ -768,12 +776,30 @@ const MeshViewer = forwardRef(function MeshViewer({
         drawPin(webX1, 0)
         drawRoller(webX2, 0)
       } else if (isCustom) {
-        (fixed_nodes || []).forEach((ni) => {
-          const [sx, sy_] = [toX(nodes[ni][0]), toY(nodes[ni][1])]
-          bcG.append('rect')
-            .attr('x', sx - 3.5).attr('y', sy_ - 3.5).attr('width', 7).attr('height', 7)
-            .attr('fill', C.ink).attr('stroke', C.ink).attr('stroke-width', 1)
-            .attr('transform', `rotate(45,${sx},${sy_})`)
+        supports.forEach(({ kind, type, nodes: on, outward }) => {
+          const [ax, ay] = pos[on[0]], [bx, by] = pos[on[on.length - 1]]
+          const nX = outward[0], nY = -outward[1]
+          if (kind === 'corner') {
+            const s = nY < -0.01 ? -1 : 1
+            bcG.append('path')
+              .attr('d', `M${ax},${ay}L${ax - 9},${ay + s * 14}H${ax + 9}Z`)
+              .attr('fill', type === 'fixed' ? C.ink : C.bg).attr('stroke', C.ink).attr('stroke-width', 1.5)
+            if (type === 'sliding') [-5, 5].forEach((dx) => bcG.append('circle')
+              .attr('cx', ax + dx).attr('cy', ay + s * 18).attr('r', 3).attr('fill', C.ink))
+          } else if (type === 'fixed') {
+            drawWall(ax + nX * 2, ay + nY * 2, bx + nX * 2, by + nY * 2, nX, nY)
+          } else {
+            const count = Math.max(2, Math.round(Math.hypot(bx - ax, by - ay) / 20))
+            d3.range(count).forEach((k) => {
+              const t = (k + 0.5) / count
+              bcG.append('circle')
+                .attr('cx', ax + (bx - ax) * t + nX * 6).attr('cy', ay + (by - ay) * t + nY * 6).attr('r', 4)
+                .attr('fill', C.bg).attr('stroke', C.ink).attr('stroke-width', 1.5)
+            })
+            bcG.append('line')
+              .attr('x1', ax + nX * 12).attr('y1', ay + nY * 12).attr('x2', bx + nX * 12).attr('y2', by + nY * 12)
+              .attr('stroke', C.ink).attr('stroke-width', 2)
+          }
         })
       }
 
@@ -871,12 +897,42 @@ const MeshViewer = forwardRef(function MeshViewer({
         drawVertical(nodeNear(geomW, (geomH * L_BRACKET_LEG_FRAC) / 2), total)
 
       } else if (isCustom) {
-        const loadNodes = load_nodes || []
-        loadNodes.forEach((ni) => drawVertical(pos[ni]))
-        if (loadNodes.length) {
-          const [x, y] = d3.least(loadNodes.map((ni) => pos[ni]), (p) => (up ? -p[1] : p[1]))
-          label(x, up ? y + arrowLen + 15 : y - arrowLen - 7, total)
-        }
+        loads.forEach(({ nodes: on, fx, fy, outward }, li) => {
+          const mag = Math.hypot(fx, fy)
+          if (mag === 0) return
+          const dx = fx / mag, dy = -fy / mag
+          const across = (fx * outward[0] + fy * outward[1]) / mag // 1 pulls away, -1 pushes in
+          const pts = on.map((n) => pos[n])
+          const at = (t) => {
+            const f = t * (pts.length - 1), k = Math.min(pts.length - 2, Math.floor(f))
+            return [0, 1].map((c) => pts[k][c] + (pts[k + 1][c] - pts[k][c]) * (f - k))
+          }
+          const len = Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1])
+          // A load running along the edge sits beside it so the arrows stay readable
+          const beside = pts.length > 1 && Math.abs(across) < 0.3
+          const count  = Math.max(1, Math.round(len / (beside ? 48 : 36)))
+          const spots  = pts.length === 1 ? pts : d3.range(count).map((k) => at((k + 0.5) / count))
+          const arrows = spots.map(([x, y]) => {
+            if (beside) {
+              const [cx, cy] = [x + outward[0] * 11, y - outward[1] * 11]
+              return [cx - dx * 17, cy - dy * 17, cx + dx * 17, cy + dy * 17]
+            }
+            return across > 0.01
+              ? [x + dx * 3, y + dy * 3, x + dx * arrowLen, y + dy * arrowLen]
+              : [x - dx * arrowLen, y - dy * arrowLen, x - dx * 3, y - dy * 3]
+          })
+          arrows.forEach((a) => drawArrow(...a))
+          if (li > 0) return
+          const text = `${fmtForce(mag)}${loads.length > 1 ? ' each' : ''}`
+          if (beside && Math.abs(outward[0]) > 0.7) {
+            const [x1, y1, x2, y2] = arrows[Math.floor(arrows.length / 2)]
+            const side = Math.sign(outward[0])
+            label((x1 + x2) / 2 + side * 9, (y1 + y2) / 2 + 4, text, side > 0 ? 'start' : 'end')
+            return
+          }
+          const [x1, y1, x2, y2] = d3.least(arrows, (a) => Math.min(a[1], a[3]))
+          label((x1 + x2) / 2, Math.min(y1, y2) - 9, text)
+        })
       }
 
       /* ── Custom load placement — click any node to add/edit a load ── */

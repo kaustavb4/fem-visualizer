@@ -1,5 +1,5 @@
 import numpy as np
-from scipy.sparse import lil_matrix
+from scipy.sparse import coo_matrix, lil_matrix
 from scipy.sparse.linalg import spsolve
 from scipy.spatial import Delaunay
 from scipy.spatial import QhullError
@@ -430,7 +430,7 @@ def solve_fem_crack_step(
     return result
 
 
-# ── Custom polygon shapes: Constant Strain Triangle (CST) elements ──
+# ── Custom polygon shapes: quadratic (6-node) triangle elements ──
 
 def _polygon_area(poly: np.ndarray) -> float:
     x, y = poly[:, 0], poly[:, 1]
@@ -449,6 +449,18 @@ def _point_in_polygon(px: float, py: float, poly: np.ndarray) -> bool:
             inside = not inside
         j = i
     return inside
+
+
+def _segment_distance(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    d = b - a
+    t = np.clip((pts - a) @ d / max(float(d @ d), 1e-300), 0, 1)
+    return np.hypot(*(pts - (a + t[:, None] * d)).T)
+
+
+def _edge_distance(px: float, py: float, poly: np.ndarray) -> float:
+    p = np.array([[px, py]])
+    return min(float(_segment_distance(p, poly[i], poly[(i + 1) % len(poly)])[0])
+               for i in range(len(poly)))
 
 
 def _triangle_area(a, b, c) -> float:
@@ -472,23 +484,25 @@ def triangulate_polygon(points, target_n: int = 16):
     maxx, maxy = poly.max(axis=0)
     span_x, span_y = max(maxx - minx, 1e-9), max(maxy - miny, 1e-9)
 
+    step = max(max(span_x, span_y) / max(target_n, 1), 1e-6)
+
+    # Split every edge into pieces of about the same size as the interior grid
     n_edges = len(poly)
-    edge_subdiv = max(1, round(target_n / n_edges))
     boundary_pts = []
     for i in range(n_edges):
         p1, p2 = poly[i], poly[(i + 1) % n_edges]
-        for t in range(edge_subdiv):
-            boundary_pts.append(p1 + (t / edge_subdiv) * (p2 - p1))
+        n = max(2, int(np.ceil(np.hypot(*(p2 - p1)) / step - 1e-9)))
+        for t in range(n):
+            boundary_pts.append(p1 + (t / n) * (p2 - p1))
     boundary_pts = np.array(boundary_pts)
 
-    step = max(span_x, span_y) / max(target_n, 1)
-    step = max(step, 1e-6)
     interior_pts = []
     x = minx + step / 2
     while x < maxx:
         y = miny + step / 2
         while y < maxy:
-            if _point_in_polygon(x, y, poly):
+            # Points hugging an edge would create needle-shaped triangles
+            if _point_in_polygon(x, y, poly) and _edge_distance(x, y, poly) > 0.4 * step:
                 interior_pts.append([x, y])
             y += step
         x += step
@@ -508,7 +522,8 @@ def triangulate_polygon(points, target_n: int = 16):
     for simplex in tri.simplices:
         a, b, c = all_pts[simplex]
         centroid = (a + b + c) / 3.0
-        if _triangle_area(a, b, c) < 1e-12:
+        # Rounding can leave hair-thin triangles along slanted edges
+        if _triangle_area(a, b, c) < 1e-5 * step ** 2:
             continue
         if _point_in_polygon(centroid[0], centroid[1], poly):
             valid.append(simplex)
@@ -516,150 +531,233 @@ def triangulate_polygon(points, target_n: int = 16):
     return all_pts, np.array(valid, dtype=int)
 
 
-def _ke_tri(nodes_e: np.ndarray, D: np.ndarray, t: float = 1.0):
-    (x1, y1), (x2, y2), (x3, y3) = nodes_e
-    twoA = (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)
-    A = abs(twoA) / 2.0
-    b1, b2, b3 = y2 - y3, y3 - y1, y1 - y2
-    c1, c2, c3 = x3 - x2, x1 - x3, x2 - x1
-    B = np.array([
-        [b1, 0,  b2, 0,  b3, 0],
-        [0,  c1, 0,  c2, 0,  c3],
-        [c1, b1, c2, b2, c3, b3],
-    ]) / (2 * A)
-    ke = B.T @ D @ B * A * t
-    return ke, B
+def _quadratic_mesh(corners: np.ndarray, tris: np.ndarray):
+    """Add a node at the middle of every triangle side.
+
+    Corner nodes keep their indices, so callers that only know about corners
+    (the viewer, custom loads) are unaffected. Returns all nodes, the 6-node
+    connectivity (corners, then sides 12, 23, 31) and a side -> node lookup.
+    """
+    mids: dict = {}
+    extra = []
+
+    def mid(a, b):
+        key = (min(a, b), max(a, b))
+        if key not in mids:
+            mids[key] = len(corners) + len(extra)
+            extra.append((corners[a] + corners[b]) / 2)
+        return mids[key]
+
+    conn = []
+    for a, b, c in tris.tolist():
+        (x1, y1), (x2, y2), (x3, y3) = corners[a], corners[b], corners[c]
+        if (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1) < 0:
+            b, c = c, b
+        conn.append([a, b, c, mid(a, b), mid(b, c), mid(c, a)])
+    return np.vstack([corners, np.array(extra)]), np.array(conn, dtype=int), mids
 
 
-def _setup_bc_load_custom(nodes: np.ndarray, elements: np.ndarray, n_dof: int, load: float,
-                           custom_loads: list | None = None):
-    F = np.zeros(n_dof)
-    constrained = set()
-
-    xs = nodes[:, 0]
-    minx, maxx = xs.min(), xs.max()
-    span = max(maxx - minx, 1e-9)
-    tol = max(0.05 * span, 1e-6)
-
-    left_idx = np.where(xs <= minx + tol)[0]
-    right_idx = np.where(xs >= maxx - tol)[0]
-
-    for n in left_idx:
-        constrained.add(2 * int(n))
-        constrained.add(2 * int(n) + 1)
-
-    if len(left_idx) < 2:
-        order = np.argsort(xs)
-        left_set = set(left_idx.tolist())
-        for n in order:
-            if n not in left_set:
-                constrained.add(2 * int(n) + 1)
-                break
-
-    # Custom loads replace the default right-edge tension entirely.
-    if custom_loads:
-        for cl in custom_loads:
-            n = int(cl['node'])
-            F[2 * n]     += float(cl.get('fx', 0.0))
-            F[2 * n + 1] += float(cl.get('fy', 0.0))
-    elif len(right_idx) > 0:
-        per = load / len(right_idx)
-        for n in right_idx:
-            F[2 * int(n) + 1] = per
-
-    active_set = set(elements.flatten().tolist())
-    for n in range(len(nodes)):
-        if n not in active_set:
-            constrained.add(2 * n)
-            constrained.add(2 * n + 1)
-
-    return sorted(constrained), F, left_idx.tolist(), right_idx.tolist()
+def _t6_geometry(P: np.ndarray):
+    """Side vectors and doubled areas for corner coordinates P of shape (m, 3, 2)."""
+    x, y = P[..., 0], P[..., 1]
+    b = np.stack([y[:, 1] - y[:, 2], y[:, 2] - y[:, 0], y[:, 0] - y[:, 1]], axis=1)
+    c = np.stack([x[:, 2] - x[:, 1], x[:, 0] - x[:, 2], x[:, 1] - x[:, 0]], axis=1)
+    twoA = x[:, 0] * b[:, 0] + x[:, 1] * b[:, 1] + x[:, 2] * b[:, 2]
+    return np.stack([b, c], axis=2) / twoA[:, None, None], twoA / 2
 
 
-def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3,
-                        load: float = -10_000.0, mesh_density: int = 16,
-                        custom_loads: list | None = None) -> dict:
+def _t6_B(gradL: np.ndarray, L) -> np.ndarray:
+    """Strain-displacement matrices (m, 3, 12) at area coordinates L."""
+    g = [(4 * L[i] - 1) * gradL[:, i] for i in range(3)]
+    g += [4 * (L[i] * gradL[:, j] + L[j] * gradL[:, i]) for i, j in ((0, 1), (1, 2), (2, 0))]
+    B = np.zeros((len(gradL), 3, 12))
+    for k, d in enumerate(g):
+        B[:, 0, 2 * k]     = d[:, 0]
+        B[:, 1, 2 * k + 1] = d[:, 1]
+        B[:, 2, 2 * k]     = d[:, 1]
+        B[:, 2, 2 * k + 1] = d[:, 0]
+    return B
+
+
+def _place_nodes(place: dict, poly: np.ndarray, corners: np.ndarray) -> list:
+    """Corner-node indices lying on a shape edge (in order) or at a shape corner."""
+    i = int(place['index'])
+    if not 0 <= i < len(poly):
+        raise ValueError('A support or load is on an edge that no longer exists')
+    a = poly[i]
+    if place['kind'] == 'corner':
+        return [int(np.argmin(np.hypot(*(corners - a).T)))]
+    b = poly[(i + 1) % len(poly)]
+    tol = 1e-6 * float(np.max(np.ptp(poly, axis=0)))
+    on = np.where(_segment_distance(corners, a, b) < tol)[0]
+    return on[np.argsort((corners[on] - a) @ (b - a))].tolist()
+
+
+def _outward(place: dict, poly: np.ndarray) -> np.ndarray:
+    """Unit vector pointing out of the shape at an edge or corner."""
+    n, i = len(poly), int(place['index'])
+    if place['kind'] == 'corner':
+        a = _outward({'kind': 'edge', 'index': (i - 1) % n}, poly)
+        v = a + _outward({'kind': 'edge', 'index': i}, poly)
+        return v / np.hypot(*v) if np.hypot(*v) > 1e-6 else a
+    d = poly[(i + 1) % n] - poly[i]
+    side = 1 if _polygon_area(poly) > 0 else -1
+    return side * np.array([d[1], -d[0]]) / np.hypot(*d)
+
+
+def solve_custom_shape(points, E: float = 200e9, nu: float = 0.3, mesh_density: int = 16,
+                       supports: list | None = None, loads: list | None = None,
+                       custom_loads: list | None = None) -> dict:
+    """Solve a drawn outline with user-chosen supports and loads.
+
+    supports: {kind: 'edge'|'corner', index, type: 'fixed'|'sliding'}. A sliding
+    edge may move along itself but not across; a sliding corner rests on level
+    ground (free sideways). loads: {kind, index, fx, fy} in newtons for the
+    whole edge or corner. custom_loads (node forces) replace loads if given.
+    """
     if len(points) < 3:
         raise ValueError('Need at least 3 points to form a shape')
-
     poly = np.array(points, dtype=float)
     if abs(_polygon_area(poly)) < 1e-9:
         raise ValueError('Polygon has zero area — points may be collinear')
+    if not supports:
+        raise ValueError('Hold the part somewhere: add at least one support')
+    if not loads and not custom_loads:
+        raise ValueError('Add at least one load')
 
-    nodes, elements = triangulate_polygon(points, target_n=mesh_density)
-    if len(elements) == 0:
+    corners, tris = triangulate_polygon(points, target_n=mesh_density)
+    if len(tris) == 0:
         raise ValueError('Failed to generate a mesh — try a simpler or larger shape')
-
-    n_nodes = len(nodes)
-    n_dof = 2 * n_nodes
+    nodes, conn, mids = _quadratic_mesh(corners, tris)
+    n_corner, n_dof = len(corners), 2 * len(nodes)
     D = _D(E, nu)
 
-    K = lil_matrix((n_dof, n_dof))
-    elem_B = []
-    for elem in elements:
-        ke, B = _ke_tri(nodes[elem], D)
-        elem_B.append(B)
-        dofs = [2 * n + d for n in elem for d in range(2)]
-        for i, di in enumerate(dofs):
-            for j, dj in enumerate(dofs):
-                K[di, dj] += ke[i, j]
-    K = K.tocsr()
+    # ── Stiffness ──
+    gradL, area = _t6_geometry(nodes[conn[:, :3]])
+    ke = np.zeros((len(conn), 12, 12))
+    for L in ((2/3, 1/6, 1/6), (1/6, 2/3, 1/6), (1/6, 1/6, 2/3)):
+        B = _t6_B(gradL, L)
+        ke += np.einsum('mji,jk,mkl,m->mil', B, D, B, area / 3)
+    dofs = np.stack([2 * conn, 2 * conn + 1], axis=2).reshape(len(conn), 12)
+    K = coo_matrix((ke.ravel(), (np.repeat(dofs, 12, axis=1).ravel(), np.tile(dofs, 12).ravel())),
+                   shape=(n_dof, n_dof)).tocsr()
 
-    constrained, F, fixed_nodes, load_nodes = _setup_bc_load_custom(nodes, elements, n_dof, load,
-                                                                      custom_loads)
-    free = [i for i in range(n_dof) if i not in set(constrained)]
+    # ── Supports: each held node is fixed, or left one direction to slide in ──
+    slide: dict = {}
+    support_out = []
+    for s in supports:
+        on = _place_nodes(s, poly, corners)
+        support_out.append({'kind': s['kind'], 'type': s['type'], 'nodes': on,
+                            'outward': _outward(s, poly).tolist()})
+        held = on + [mids[k] for k in ((min(p), max(p)) for p in zip(on, on[1:])) if k in mids]
+        if s['type'] == 'fixed':
+            direction = None
+        elif s['kind'] == 'corner':
+            direction = np.array([1.0, 0.0])
+        else:
+            i = int(s['index'])
+            d = poly[(i + 1) % len(poly)] - poly[i]
+            direction = d / np.hypot(*d)
+        for n in held:
+            if n in slide and direction is not None and slide[n] is not None \
+                    and abs(slide[n][0] * direction[1] - slide[n][1] * direction[0]) < 1e-9:
+                continue
+            slide[n] = None if n in slide else direction
 
-    U = np.zeros(n_dof)
-    if free:
-        U[free] = spsolve(K[np.ix_(free, free)], F[free])
+    # The part must not be able to shift or rotate as a whole
+    center, size = poly.mean(axis=0), float(np.max(np.ptp(poly, axis=0)))
+    blocked = []
+    for n, d in slide.items():
+        x, y = (nodes[n] - center) / size
+        for nx_, ny_ in ([(1, 0), (0, 1)] if d is None else [(-d[1], d[0])]):
+            blocked.append([nx_, ny_, x * ny_ - y * nx_])
+    if np.linalg.matrix_rank(np.array(blocked), tol=1e-6) < 3:
+        raise ValueError('The part can still slide or spin. Add another support')
 
-    elem_vm, elem_stress, elem_strain_mag = [], [], []
-    for i, elem in enumerate(elements):
-        u_e = np.array([U[2 * n + d] for n in elem for d in range(2)])
-        eps = elem_B[i] @ u_e
-        ex, ey, gxy = float(eps[0]), float(eps[1]), float(eps[2])
-        elem_strain_mag.append(float(np.sqrt(ex ** 2 + ey ** 2 + gxy ** 2)))
-        s = D @ eps
-        sx, sy, txy = float(s[0]), float(s[1]), float(s[2])
-        elem_stress.append([sx, sy, txy])
-        elem_vm.append(float(np.sqrt(sx ** 2 - sx * sy + sy ** 2 + 3 * txy ** 2)))
-
-    node_vm_acc = np.zeros(n_nodes)
-    node_cnt = np.zeros(n_nodes)
-    for i, elem in enumerate(elements):
-        for n in elem:
-            node_vm_acc[n] += elem_vm[i]
-            node_cnt[n] += 1
-    safe_cnt = np.where(node_cnt > 0, node_cnt, 1.0)
-    node_vm = np.where(node_cnt > 0, node_vm_acc / safe_cnt, 0.0)
-
-    displacements = [[float(U[2 * i]), float(U[2 * i + 1])] for i in range(n_nodes)]
-
-    U_mag = np.hypot(U[0::2], U[1::2])
-    max_disp = float(np.max(U_mag))
-    if max_disp > 0:
-        max_disp_node_idx = int(np.argmax(U_mag))
-        max_vm_node_idx = int(np.argmax(node_vm))
+    # ── Loads ──
+    F = np.zeros(n_dof)
+    load_out = []
+    if custom_loads:
+        for cl in custom_loads:
+            n = int(cl['node'])
+            if not 0 <= n < n_corner:
+                raise ValueError('A custom load is on a point that no longer exists')
+            F[2 * n]     += float(cl.get('fx', 0.0))
+            F[2 * n + 1] += float(cl.get('fy', 0.0))
     else:
-        max_disp_node_idx = -1
-        max_vm_node_idx = -1
+        for ld in loads:
+            on = _place_nodes(ld, poly, corners)
+            f = np.array([float(ld.get('fx', 0.0)), float(ld.get('fy', 0.0))])
+            load_out.append({'kind': ld['kind'], 'nodes': on, 'fx': float(f[0]), 'fy': float(f[1]),
+                             'outward': _outward(ld, poly).tolist()})
+            if len(on) == 1:
+                F[2 * on[0]:2 * on[0] + 2] += f
+                continue
+            total = float(np.hypot(*(corners[on[-1]] - corners[on[0]])))
+            for a, b in zip(on, on[1:]):
+                share = f * float(np.hypot(*(corners[b] - corners[a]))) / total
+                m = mids.get((min(a, b), max(a, b)))
+                # An even pull on a quadratic side splits 1/6, 4/6, 1/6
+                parts = [(a, 1/2), (b, 1/2)] if m is None else [(a, 1/6), (m, 4/6), (b, 1/6)]
+                for n, w in parts:
+                    F[2 * n:2 * n + 2] += share * w
+
+    # ── Solve on the directions that are still free to move ──
+    used = np.zeros(len(nodes), dtype=bool)
+    used[conn] = True
+    rows, cols, vals, q = [], [], [], 0
+    for n in np.where(used)[0].tolist():
+        basis = ((1.0, 0.0), (0.0, 1.0)) if n not in slide else () if slide[n] is None else (slide[n],)
+        for dx, dy in basis:
+            rows += [2 * n, 2 * n + 1]; cols += [q, q]; vals += [dx, dy]
+            q += 1
+    U = np.zeros(n_dof)
+    if q:
+        T = coo_matrix((vals, (rows, cols)), shape=(n_dof, q)).tocsr()
+        U = T @ spsolve((T.T @ K @ T).tocsc(), T.T @ F)
+        if not np.all(np.isfinite(U)):
+            raise ValueError('This shape could not be solved. Check that its sides do not cross')
+
+    # ── Stress and strain ──
+    u_e = U[dofs]
+    def strain_at(L):
+        return np.einsum('mij,mj->mi', _t6_B(gradL, L), u_e)
+    def von_mises(sig):
+        sx, sy, txy = sig.T
+        return np.sqrt(sx ** 2 - sx * sy + sy ** 2 + 3 * txy ** 2)
+
+    eps = strain_at((1/3, 1/3, 1/3))
+    sig = eps @ D
+    elem_vm = von_mises(sig)
+
+    # Average the stress components of neighbouring elements at each corner
+    acc, cnt = np.zeros((n_corner, 3)), np.zeros(n_corner)
+    for k, L in enumerate(((1, 0, 0), (0, 1, 0), (0, 0, 1))):
+        np.add.at(acc, conn[:, k], strain_at(L) @ D)
+        np.add.at(cnt, conn[:, k], 1)
+    node_vm = von_mises(acc / np.maximum(cnt, 1)[:, None])
+
+    Uc = U[:2 * n_corner].reshape(-1, 2)
+    U_mag = np.hypot(*Uc.T)
+    moved = float(U_mag.max()) > 0
 
     return {
         'nx': 0,
         'ny': 0,
-        'nodes': nodes.tolist(),
-        'elements': elements.tolist(),
-        'displacements': displacements,
-        'von_mises': elem_vm,
+        'nodes': corners.tolist(),
+        'elements': conn[:, :3].tolist(),
+        'dofs': int(2 * used.sum()),
+        'displacements': Uc.tolist(),
+        'von_mises': elem_vm.tolist(),
         'node_vm': node_vm.tolist(),
-        'stresses': elem_stress,
-        'strain_mag': elem_strain_mag,
-        'max_displacement': max_disp,
-        'max_von_mises': float(max(elem_vm)) if elem_vm else 0.0,
-        'max_disp_node_idx': max_disp_node_idx,
-        'max_vm_node_idx': max_vm_node_idx,
+        'stresses': sig.tolist(),
+        'strain_mag': np.sqrt((eps ** 2).sum(axis=1)).tolist(),
+        'max_displacement': float(U_mag.max()),
+        'max_von_mises': float(node_vm.max()),
+        'max_disp_node_idx': int(U_mag.argmax()) if moved else -1,
+        'max_vm_node_idx': int(node_vm.argmax()) if moved else -1,
         'problem_type': 'custom',
         'load_type': 'custom' if custom_loads else 'point',
-        'fixed_nodes': fixed_nodes,
-        'load_nodes': load_nodes,
+        'supports': support_out,
+        'loads': load_out,
     }

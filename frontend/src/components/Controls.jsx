@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { PROBLEMS, MATERIALS, RECT_BEAMS, matchMaterial, yieldPascals, fmtFactor } from '../problems'
+import { countConditions } from '../shape'
 import { Group, Icon, NumberRow, Row, Segmented, SliderRow, ToggleRow } from './ui'
 
 const LAST_STEP = 20
@@ -124,13 +125,20 @@ function FractureGroup({
   )
 }
 
-function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, shapePoints, onEditShape, onResetShape }) {
+const DRAW_HELP = 'A fixed edge can’t move. A sliding edge can move along itself but not away from the support.'
+
+function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, conditions, shapePoints, onEditShape, onResetShape }) {
+  const counts = [['Fixed', 'fixed'], ['Sliding', 'sliding'], ['Loaded', 'load']]
+    .map(([label, type]) => [label, countConditions(conditions, type)]).filter(([, n]) => n > 0)
   return (
-    <Group title="Drawing" footer="The left edge is held in place. The load acts on the right edge.">
+    <Group title="Drawing" footer={counts.length > 0 ? DRAW_HELP : 'Close the outline, then choose where it is held and loaded.'}>
       <ToggleRow label="Snap to grid" checked={snapToGrid} onChange={setSnapToGrid} />
+      {counts.map(([label, n]) => (
+        <Row key={label} label={label}><span className="row-value">{n} place{n === 1 ? '' : 's'}</span></Row>
+      ))}
       {shapePoints.length > 0 && (
         <div className="row button-row">
-          {customMeshData && <button type="button" className="btn" onClick={onEditShape}>Edit shape</button>}
+          {customMeshData && <button type="button" className="btn" onClick={onEditShape}>Edit setup</button>}
           <button type="button" className="btn btn-destructive" onClick={onResetShape}>Start over</button>
         </div>
       )}
@@ -140,6 +148,7 @@ function DrawingGroup({ snapToGrid, setSnapToGrid, customMeshData, shapePoints, 
 
 function LoadGroup({
   mode, problemType, params, setParams, loadType, onLoadType, customLoads, onClearLoads, customMeshData,
+  conditions, loadDirection, setLoadDirection,
 }) {
   const isRect = mode !== 'draw' && RECT_BEAMS.includes(problemType)
   const pullOnly = mode !== 'draw' && PROBLEMS[problemType].loadAxis === 'pull'
@@ -147,7 +156,7 @@ function LoadGroup({
   const canPlace = mode === 'preset' || (mode === 'draw' && customMeshData)
   const options = isRect
     ? [{ id: 'point', label: 'One point' }, { id: 'distributed', label: 'Spread' }]
-    : [{ id: 'point', label: 'Standard' }]
+    : [{ id: 'point', label: mode === 'draw' ? 'Chosen places' : 'Standard' }]
   if (canPlace) options.push({ id: 'custom', label: 'Custom' })
 
   const setMagnitude = (kN) => setParams((p) => ({ ...p, load: (p.load > 0 ? 1 : -1) * kN * 1000 }))
@@ -170,9 +179,16 @@ function LoadGroup({
         </div>
       ) : (
         <>
-          <NumberRow label={loadType === 'distributed' ? 'Total force' : 'Force'} unit="kN" min={0} step={1}
+          <NumberRow label={loadType === 'distributed' ? 'Total force'
+            : mode === 'draw' && countConditions(conditions, 'load') > 1 ? 'Force on each' : 'Force'} unit="kN" min={0} step={1}
             value={+(Math.abs(params.load) / 1000).toPrecision(6)} onChange={setMagnitude} />
-          {!pullOnly && (
+          {mode === 'draw' && (
+            <Row label="Direction" stacked>
+              <Segmented label="Load direction" className="segmented-fill" value={loadDirection} onChange={setLoadDirection}
+                options={[{ id: 'down', label: 'Down' }, { id: 'up', label: 'Up' }, { id: 'left', label: 'Left' }, { id: 'right', label: 'Right' }]} />
+            </Row>
+          )}
+          {mode !== 'draw' && !pullOnly && (
             <Row label="Direction">
               <Segmented label="Load direction" value={params.load > 0 ? 'up' : 'down'}
                 options={[{ id: 'down', label: 'Down' }, { id: 'up', label: 'Up' }]}

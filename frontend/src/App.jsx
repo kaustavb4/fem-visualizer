@@ -6,9 +6,16 @@ import ConvergenceModal from './components/ConvergenceModal'
 import WelcomeModal from './components/WelcomeModal'
 import ResultsBar from './components/ResultsBar'
 import { Icon, Popover, Segmented, SliderRow, ToggleRow } from './components/ui'
+import { countConditions, defaultConditions, isHeld, splitEdge, toSolverConditions } from './shape'
 import { PROBLEMS, matchMaterial, postJson, yieldPascals } from './problems'
 
 const SHAPE_SCALE = 120 // px per meter, used when converting drawn points to FEM coordinates
+const PICK_HINTS = {
+  fixed: 'Click an edge or corner to hold it still.',
+  sliding: 'Click an edge to let it slide along itself, or a corner to rest it on level ground.',
+  load: 'Click the edges or corners the load acts on.',
+  split: 'Click an edge to add a corner there, so you can hold or load just part of it.',
+}
 const NO_LOADS    = [] // one shared empty list, so clearing twice doesn't trigger another solve
 const WELCOME_KEY = 'fem_visualizer_welcomed'
 const THEME_KEY   = 'fem_visualizer_theme'
@@ -92,6 +99,9 @@ export default function App() {
   // Draw Shape mode state
   const [shapePoints, setShapePoints]     = useState([])
   const [shapeClosed, setShapeClosed]     = useState(false)
+  const [conditions, setConditions]       = useState({}) // supports and loads, see shape.js
+  const [pickTool, setPickTool]           = useState('fixed')
+  const [loadDirection, setLoadDirection] = useState('down')
   const [customMeshData, setCustomMeshData] = useState(null)
   const [customLoading, setCustomLoading] = useState(false)
   const [customError, setCustomError]     = useState(null)
@@ -211,6 +221,8 @@ export default function App() {
   const resetShape = () => {
     setShapePoints([])
     setShapeClosed(false)
+    setConditions({})
+    setPickTool('fixed')
     setCustomMeshData(null)
     setCustomError(null)
     setCanvasHeightPx(null)
@@ -223,7 +235,7 @@ export default function App() {
   // Each point placed or shape-close action records a {points, closed}
   // snapshot of the *previous* state so it can be restored later.
   const pushShapeHistory = () => {
-    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed }])
+    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed, conditions }])
     setShapeFuture([])
   }
 
@@ -235,24 +247,47 @@ export default function App() {
   const closeShape = () => {
     pushShapeHistory()
     setShapeClosed(true)
+    setConditions(defaultConditions(shapePoints))
+  }
+
+  // Clicking a place with the tool it already has clears it
+  const pickPlace = (key) => {
+    pushShapeHistory()
+    setConditions(({ [key]: current, ...rest }) => (current === pickTool ? rest : { ...rest, [key]: pickTool }))
+  }
+
+  const splitShapeEdge = (index, point) => {
+    pushShapeHistory()
+    const next = splitEdge(shapePoints, conditions, index, point)
+    setShapePoints(next.points)
+    setConditions(next.conditions)
+  }
+
+  // Custom loads belong to one mesh, which editing the shape replaces
+  const editShape = () => {
+    if (loadType === 'custom') changeLoadType('point')
+    setCustomError(null)
+    setCustomMeshData(null)
   }
 
   const undoShapePoint = () => {
     if (shapeHistory.length === 0) return
     const prev = shapeHistory[shapeHistory.length - 1]
     setShapeHistory((h) => h.slice(0, -1))
-    setShapeFuture((f) => [{ points: shapePoints, closed: shapeClosed }, ...f])
+    setShapeFuture((f) => [{ points: shapePoints, closed: shapeClosed, conditions }, ...f])
     setShapePoints(prev.points)
     setShapeClosed(prev.closed)
+    setConditions(prev.conditions)
   }
 
   const redoShapePoint = () => {
     if (shapeFuture.length === 0) return
     const next = shapeFuture[0]
     setShapeFuture((f) => f.slice(1))
-    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed }])
+    setShapeHistory((h) => [...h, { points: shapePoints, closed: shapeClosed, conditions }])
     setShapePoints(next.points)
     setShapeClosed(next.closed)
+    setConditions(next.conditions)
   }
 
   const solveCustomShape = async () => {
@@ -272,7 +307,7 @@ export default function App() {
         points: femPoints,
         E: params.E,
         nu: params.nu,
-        load: params.load,
+        ...toSolverConditions(conditions, Math.abs(params.load), loadDirection),
         mesh_density: meshDensity,
         custom_loads: loadsPayload,
       })
@@ -295,7 +330,7 @@ export default function App() {
     if (mode !== 'draw' || !customMeshData || (loadType === 'custom' && customLoads.length === 0)) return
     const t = setTimeout(() => solveCustomShape(), 350)
     return () => clearTimeout(t)
-  }, [mode, params.E, params.nu, params.load, meshDensity, loadType, customLoads])
+  }, [mode, params.E, params.nu, params.load, loadDirection, meshDensity, loadType, customLoads])
 
   useEffect(() => { propSpeedRef.current = propSpeed }, [propSpeed])
 
@@ -444,6 +479,8 @@ export default function App() {
       params,
       shapePoints,
       shapeClosed,
+      conditions,
+      loadDirection,
       canvasHeightPx,
       meshDensity,
       loadType,
@@ -478,6 +515,9 @@ export default function App() {
         setParams(nextParams)
         if (Array.isArray(p.shapePoints))         setShapePoints(p.shapePoints)
         if (typeof p.shapeClosed === 'boolean')   setShapeClosed(p.shapeClosed)
+        // Files saved before supports could be chosen get the usual ones
+        setConditions(p.conditions ?? (p.shapeClosed ? defaultConditions(p.shapePoints) : {}))
+        setLoadDirection(p.loadDirection ?? (nextParams.load > 0 ? 'up' : 'down'))
         if (p.canvasHeightPx != null)             setCanvasHeightPx(p.canvasHeightPx)
         if (p.meshDensity != null)                setMeshDensity(p.meshDensity)
         setLoadType(p.loadType === 'custom' && nextLoads.length === 0 ? 'point' : p.loadType ?? 'point')
@@ -510,6 +550,11 @@ export default function App() {
   const isDraw     = mode === 'draw'
   const drawing    = isDraw && !customMeshData
   const busy       = isDraw ? customLoading : loading
+  const missing    = !shapeClosed ? null
+    : !countConditions(conditions, 'fixed') && !countConditions(conditions, 'sliding') ? 'Hold the part somewhere first.'
+      : !isHeld(shapePoints, conditions) ? 'The part can still slide or spin. Add another support.'
+        : !countConditions(conditions, 'load') ? 'Choose where the load acts.'
+          : null
   const problem    = isDraw ? customError : error
   const retry      = isDraw ? solveCustomShape : () => solve(params, problemType, loadType)
   const comparing  = compareMode && mode === 'preset'
@@ -572,6 +617,20 @@ export default function App() {
 
       <div className="workspace">
         <main className="stage">
+          {drawing && (
+            <div className="viewbar">
+              {shapeClosed ? (
+                <Segmented label="What to place" value={pickTool} onChange={setPickTool}
+                  options={[
+                    { id: 'fixed', label: 'Fixed', title: 'Cannot move at all, like a welded or bolted face' },
+                    { id: 'sliding', label: 'Sliding', title: 'Can slide along the surface but not through it' },
+                    { id: 'load', label: 'Load', title: 'Where the force is applied' },
+                    { id: 'split', label: 'Split edge', title: 'Add a corner to hold or load only part of an edge' },
+                  ]} />
+              ) : <strong className="viewbar-title">Draw the outline</strong>}
+            </div>
+          )}
+
           {!drawing && (
             <div className="viewbar">
               <Segmented label="View" value={viewMode}
@@ -640,15 +699,20 @@ export default function App() {
                   onRedo={redoShapePoint}
                   canUndo={shapeHistory.length > 0}
                   canRedo={shapeFuture.length > 0}
+                  conditions={conditions}
+                  tool={pickTool}
+                  loadDirection={loadDirection}
+                  onPick={pickPlace}
+                  onSplit={splitShapeEdge}
                 />
                 {shapePoints.length > 0 && (
                   <div className="draw-bar">
                     <span role="status">
-                      {shapeClosed ? 'Your shape is ready.'
+                      {shapeClosed ? (missing ?? PICK_HINTS[pickTool])
                         : shapePoints.length < 3 ? 'Keep clicking to add corners.'
                           : 'Click the first corner to finish.'}
                     </span>
-                    <button className="btn btn-primary" disabled={customLoading || shapePoints.length < 3}
+                    <button className="btn btn-primary" disabled={customLoading || shapePoints.length < 3 || missing !== null}
                       onClick={shapeClosed ? solveCustomShape : closeShape}>
                       {!shapeClosed ? 'Close shape' : customLoading ? 'Analyzing…' : 'Analyze'}
                     </button>
@@ -708,7 +772,8 @@ export default function App() {
           compareNy={compareNy} setCompareNy={setCompareNy}
           meshDensity={meshDensity} setMeshDensity={setMeshDensity}
           snapToGrid={snapToGrid} setSnapToGrid={setSnapToGrid}
-          shapePoints={shapePoints} onEditShape={() => setCustomMeshData(null)} onResetShape={resetShape}
+          shapePoints={shapePoints} onEditShape={editShape}
+          conditions={shapeClosed ? conditions : {}} loadDirection={loadDirection} setLoadDirection={setLoadDirection} onResetShape={resetShape}
           onOpenConvergence={() => setShowConvergence(true)}
           crackElemIdx={crackElemIdx} onClearCrack={clearCrack}
           propSteps={propSteps} propStepIdx={propStepIdx}
@@ -720,7 +785,10 @@ export default function App() {
 
       {showConvergence && (
         <ConvergenceModal mode={mode} problemType={problemType} params={params} loadType={loadType}
-          femPoints={femPointsForConvergence} meshDensity={meshDensity} onClose={() => setShowConvergence(false)} />
+          shape={femPointsForConvergence && {
+            points: femPointsForConvergence,
+            ...toSolverConditions(conditions, Math.abs(params.load), loadDirection),
+          }} meshDensity={meshDensity} onClose={() => setShowConvergence(false)} />
       )}
       {showWelcome && <WelcomeModal onClose={closeWelcome} />}
     </div>

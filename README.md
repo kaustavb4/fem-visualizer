@@ -16,7 +16,8 @@ A browser-based 2D finite element analysis tool for real-time structural simulat
 
 ## Features
 
-- **Draw custom shapes** — freehand polygon drawing with automatic CST mesh generation
+- **Draw custom shapes** — polygon drawing with automatic meshing into quadratic (6-node) triangles
+- **Choose supports and loads** — click edges or corners to fix them, let them slide, or load them; split an edge to use only part of it
 - **Real-time stress analysis** — von Mises stress heatmap with smooth D3 contour rendering
 - **Crack propagation** — place a notch, watch progressive element failure animate step-by-step
 - **Material presets** — common engineering materials with preset yield strengths
@@ -32,7 +33,7 @@ A browser-based 2D finite element analysis tool for real-time structural simulat
 | Frontend | React 18, Vite |
 | Visualization | D3.js |
 | Backend | Python, FastAPI, Uvicorn |
-| Solver | NumPy, SciPy (Q4 bilinear elements, 2×2 Gauss quadrature) |
+| Solver | NumPy, SciPy (Q4 bilinear elements for presets, T6 quadratic triangles for drawn shapes) |
 | PDF export | jsPDF |
 
 ---
