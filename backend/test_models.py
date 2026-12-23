@@ -23,8 +23,8 @@ def test_cantilever():
 
 
 def test_simply_supported():
-    r = solve_fem(40, 16, 3, 0.5, load=-1e4, thickness=T, problem_type='simply_supported')
-    close(r['max_von_mises'], 1.8e6, 0.05, 'peak stress')
+    r = solve_fem(60, 20, 3, 0.5, load=-1e4, thickness=T, problem_type='simply_supported')
+    close(r['max_von_mises'], 1.8e6, 0.04, 'peak stress')
     assert r['near_point_vm'] > r['max_von_mises'], 'the load point is left out and reported apart'
     for reaction in r['reactions']:
         close(reaction['fy'], 5e3, 1e-6, 'support force')

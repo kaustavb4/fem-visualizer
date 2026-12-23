@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useId, forwardRef, useImperativeHandle } from 'react'
 import * as d3 from 'd3'
+import { frameOf } from '../framing'
 import { QuantityRow } from './ui'
 import { SAFETY_TICKS, contourPaths, elementsOver, peakWarning, planContours, resultField, safetyField } from '../results'
 import { PROBLEMS, matchMaterial, pointsUp, reactionName, yieldPascals } from '../problems'
@@ -27,8 +28,6 @@ const FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-
 
 const loadDirectionName = ({ fx, fy, push }) => (push != null ? 'Into the part' : Math.abs(fx) > Math.abs(fy)
   ? (fx > 0 ? 'Right' : 'Left') : (fy > 0 ? 'Up' : 'Down'))
-
-const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 // Share of the width and height taken by the L-bracket's legs, as in fem.py
 const L_BRACKET_LEG_FRAC = 0.35
@@ -62,18 +61,12 @@ const MeshViewer = forwardRef(function MeshViewer({
     return () => observer.disconnect()
   }, [])
 
-  // The entrance animation plays when a different model appears, not on every
-  // live update while someone is adjusting a value. The flag is cleared by the
-  // animation's first frame rather than here, because StrictMode runs effects
-  // twice on mount and the second run must still see it.
-  const newSolvePendingRef = useRef(false)
-  const lastModelRef       = useRef(null)
-  const modelKey           = meshData?.problem_type
+  // Zoom and pan belong to the model they were made on
+  const modelKey = meshData?.problem_type
   useEffect(() => {
-    if (!modelKey || lastModelRef.current === modelKey) return
-    lastModelRef.current = modelKey
-    newSolvePendingRef.current = !crackMode && !reducedMotion()
-  }, [modelKey, crackMode])
+    if (!svgRef.current || !zoomBehaviorRef.current) return
+    d3.select(svgRef.current).interrupt().call(zoomBehaviorRef.current.transform, d3.zoomIdentity)
+  }, [modelKey])
 
   // Readings pinned by clicking the part, as node indices of the current mesh
   const [pins, setPins] = useState([])
@@ -361,7 +354,6 @@ const MeshViewer = forwardRef(function MeshViewer({
     }
     if (!svgRef.current || !meshData) return
 
-    const isNewSolve = newSolvePendingRef.current
     const C = PALETTES[theme]
     const uid = (name) => `${name}-${instanceId}`
 
@@ -389,13 +381,14 @@ const MeshViewer = forwardRef(function MeshViewer({
     const geomW = maxX - originX || 1
     const geomH = maxY - originY || 1
 
-    const scX = drawW / geomW
-    const scY = drawH / geomH
-    const sc  = Math.min(scX, scY)
+    // The frame holds both the resting and the bent shape, so the whole part is
+    // in view at any exaggeration and doesn't jump between views
+    const [frameX0, frameX1, frameY0, frameY1] = frameOf(meshData, crackMode ? 0 : dispScale)
+    const sc  = Math.min(drawW / (frameX1 - frameX0 || 1), drawH / (frameY1 - frameY0 || 1))
     const bW  = geomW * sc
     const bH  = geomH * sc
-    const ox  = (drawW - bW) / 2
-    const oy  = (drawH - bH) / 2
+    const ox  = (drawW - (frameX1 - frameX0) * sc) / 2 + (originX - frameX0) * sc
+    const oy  = (drawH - (frameY1 - frameY0) * sc) / 2 + (frameY1 - maxY) * sc
 
     const toX = (x) => ox + (x - originX) * sc
     const toY = (y) => oy + bH - (y - originY) * sc
@@ -410,10 +403,8 @@ const MeshViewer = forwardRef(function MeshViewer({
       ? (crackMode ? elements.filter((_, i) => von_mises[i] > yieldPa) : elementsOver(meshData, yieldPa)) : []
 
     // ── Draw function (called each animation frame) ────────────────
-    // waveT: 0..1 progress of the post-solve stress reveal sweep; 1 means
-    // fully revealed (the normal, non-animated state).
     let plan = null // contour shapes, worked out once and reused by every frame
-    const drawFrame = (animDispScale, waveT = 1) => {
+    const drawFrame = (animDispScale) => {
       const pos = nodes.map((n, i) => {
         if (useUndeformed) return [toX(n[0]), toY(n[1])]
         const [ux, uy] = displacements[i]
@@ -497,60 +488,6 @@ const MeshViewer = forwardRef(function MeshViewer({
         })
       }
 
-      /* ── Post-solve stress reveal wave ── */
-      // Builds a soft-edged gradient mask that sweeps from the least-displaced
-      // ("fixed") end of the structure toward the most-displaced ("loaded")
-      // end, so stress colors fade in along the load path rather than
-      // appearing all at once. Only built while actively animating (waveT<1);
-      // the settled (waveT===1) render skips this entirely so the final
-      // state is pixel-identical to the pre-animation rendering.
-      let waveMaskId = null
-      if (viewMode === 'stress' && waveT < 1) {
-        const dispMag = displacements.map(([ux, uy]) => Math.hypot(ux, uy))
-        let minIdx = 0, maxIdx = 0
-        for (let i = 1; i < dispMag.length; i++) {
-          if (dispMag[i] < dispMag[minIdx]) minIdx = i
-          if (dispMag[i] > dispMag[maxIdx]) maxIdx = i
-        }
-        let [gx1, gy1] = pos[minIdx]
-        let [gx2, gy2] = pos[maxIdx]
-        if (Math.hypot(gx2 - gx1, gy2 - gy1) < 1) {
-          // Degenerate (near-uniform displacement) — fall back to a plain
-          // left-to-right sweep so the animation still reads as a wave.
-          gx1 = ox; gy1 = oy + bH / 2
-          gx2 = ox + bW; gy2 = oy + bH / 2
-        }
-
-        const gradId = `wave-grad-${instanceId}`
-        waveMaskId = `wave-mask-${instanceId}`
-        const waveGrad = defs.append('linearGradient')
-          .attr('id', gradId)
-          .attr('gradientUnits', 'userSpaceOnUse')
-          .attr('x1', gx1).attr('y1', gy1).attr('x2', gx2).attr('y2', gy2)
-
-        const band = 0.18
-        const clamp01 = (v) => Math.max(0, Math.min(1, v))
-        const stops = [
-          [0,                              1],
-          [clamp01(waveT - band),          1],
-          [clamp01(waveT),                 0.45],
-          [clamp01(waveT + band * 0.4),    0],
-          [1,                              0],
-        ]
-        stops.forEach(([offset, opacity]) => {
-          waveGrad.append('stop')
-            .attr('offset', `${offset * 100}%`)
-            .attr('stop-color', '#fff')
-            .attr('stop-opacity', opacity)
-        })
-
-        defs.append('mask').attr('id', waveMaskId).attr('maskUnits', 'userSpaceOnUse')
-          .append('rect')
-          .attr('x', ox - 60).attr('y', oy - 60)
-          .attr('width', bW + 120).attr('height', bH + 120)
-          .attr('fill', `url(#${gradId})`)
-      }
-
       if (safety && !yieldPa) {
         const safeG = g.append('g').attr('class', 'elements-safety')
 
@@ -571,9 +508,8 @@ const MeshViewer = forwardRef(function MeshViewer({
 
       } else {
         const cg = g.append('g')
-        if (waveMaskId) cg.attr('mask', `url(#${waveMaskId})`)
         // Odd for signed results, so the middle band around zero is neutral
-        const levels = (animate || waveT < 1 || elements.length > 1500 ? 12 : 24) - (field.lo < 0 ? 1 : 0)
+        const levels = (animate || elements.length > 1500 ? 12 : 24) - (field.lo < 0 ? 1 : 0)
         if (plan?.levels !== levels) plan = { levels, ...planContours(elements, nodes.length, field, levels) }
         if (viewMode === 'deformed' && !showOriginal) {
           // The lowest band covers the whole part, so its outline is the part's
@@ -897,7 +833,7 @@ const MeshViewer = forwardRef(function MeshViewer({
           return Math.hypot(pos[i][0] - mx, pos[i][1] - my) < 24 ? i : -1
         }
         hitG.append('rect')
-          .attr('x', ox - 24).attr('y', oy - 24).attr('width', bW + 48).attr('height', bH + 48)
+          .attr('x', -M.left).attr('y', -M.top).attr('width', W).attr('height', H)
           .attr('fill', 'transparent').attr('class', 'node-load-area')
         const dots = hitG.selectAll('circle').data(nodes.map((_, i) => i)).join('circle')
           .attr('cx', (i) => pos[i][0])
@@ -1133,7 +1069,7 @@ const MeshViewer = forwardRef(function MeshViewer({
         isCustom ? `${elements.length} triangles` : `${fmtLength(geomW)} × ${fmtLength(geomH)}`,
         !isCustom && (fromOutline ? `${elements.length} triangles` : `${nx} × ${ny} mesh`),
         useUndeformed ? 'shown without bending'
-          : max_displacement > 0 && `movement shown ×${Math.round(animDispScale).toLocaleString('en-US')}`,
+          : max_displacement > 0 && `movement shown ×${Math.round(dispScale).toLocaleString('en-US')}`,
       ].filter(Boolean).join('  ·  ')
       gFixed.append('text')
         .attr('x', compact ? drawW / 2 : -M.left + 16).attr('y', drawH + M.bottom - 14)
@@ -1142,59 +1078,18 @@ const MeshViewer = forwardRef(function MeshViewer({
         .text(caption)
     } // end drawFrame
 
-    // ── Animation ────────────────────────────────────────────────
-    // Re-created on every redraw so it always closes over the current
-    // dispScale/drawFrame; exposed via a ref so the Replay button (which
-    // lives outside this effect) can re-trigger it on demand.
-    const runWaveAnimation = () => {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
-      const start    = performance.now()
-      const duration = 900
-      const loop = (now) => {
-        newSolvePendingRef.current = false
-        const t    = Math.max(0, Math.min(1, (now - start) / duration))
-        const ease = 1 - Math.pow(1 - t, 3)
-        drawFrame(dispScale, ease)
-        if (t < 1) animFrameRef.current = requestAnimationFrame(loop)
-        else animFrameRef.current = null
-      }
-      animFrameRef.current = requestAnimationFrame(loop)
-    }
+    // Exports use the fully bent shape, whatever the animation is showing
+    settleRef.current = () => { if (animate) drawFrame(dispScale) }
 
-
-    settleRef.current = () => {
-      if (animate) { drawFrame(dispScale, 1); return }
-      if (!animFrameRef.current) return
-      cancelAnimationFrame(animFrameRef.current)
-      animFrameRef.current = null
-      drawFrame(dispScale, 1)
-    }
-
+    drawFrame(dispScale)
     if (animate && !useUndeformed) {
       // Bend back and forth until switched off
       const start = performance.now()
       const loop = (now) => {
-        newSolvePendingRef.current = false
-        drawFrame(dispScale * (1 - Math.cos(Math.max(0, now - start) / 450)) / 2, 1)
+        drawFrame(dispScale * (1 - Math.cos(Math.max(0, now - start) / 450)) / 2)
         animFrameRef.current = requestAnimationFrame(loop)
       }
       animFrameRef.current = requestAnimationFrame(loop)
-    } else if (isNewSolve && viewMode === 'deformed' && !showOriginal) {
-      const start    = performance.now()
-      const duration = 650
-      const loop = (now) => {
-        newSolvePendingRef.current = false
-        const t    = Math.max(0, Math.min(1, (now - start) / duration))
-        const ease = 1 - Math.pow(1 - t, 3)
-        drawFrame(dispScale * ease)
-        if (t < 1) animFrameRef.current = requestAnimationFrame(loop)
-        else animFrameRef.current = null
-      }
-      animFrameRef.current = requestAnimationFrame(loop)
-    } else if (isNewSolve && viewMode === 'stress') {
-      runWaveAnimation()
-    } else {
-      drawFrame(dispScale, 1)
     }
 
     return () => {

@@ -62,7 +62,7 @@ uvicorn main:app --port 8000
 
 The API will be available at `http://localhost:8000`.
 
-Check the solver against textbook results with `python test_models.py` and `python test_custom_shape.py`.
+Check the solver against textbook results with `python test_models.py` and `python test_custom_shape.py`. Check the drawing math with `npm test` in `frontend`.
 
 ### Frontend
 

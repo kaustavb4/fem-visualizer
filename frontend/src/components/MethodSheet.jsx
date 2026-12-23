@@ -32,7 +32,7 @@ function Validation() {
   const { cases, convergence: c } = data
   return (
     <>
-      <p className="sheet-lead">Textbook problems solved just now by this app’s own solver, beside the known answers. Steel, 100 mm thick.</p>
+      <p className="sheet-lead">Textbook problems solved just now by this app’s own solver, beside the known answers. Steel, 100 mm thick. The largest difference below is {Math.max(...cases.map((x) => Math.abs(x.error))).toFixed(1)}%. These cases say nothing about parts unlike them.</p>
       <div className="table-wrap">
         <table>
           <thead><tr><th>Case</th><th>Known answer</th><th>This app</th><th>Difference</th></tr></thead>

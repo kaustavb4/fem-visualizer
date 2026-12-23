@@ -16,7 +16,7 @@ export const PROBLEMS = {
     label: 'Supported',
     desc: 'Resting on a support at each end',
     loadAxis: 'vertical',
-    defaults: { nx: 40, ny: 16, width: 3, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
+    defaults: { nx: 60, ny: 20, width: 3, height: 0.5, E: 200e9, nu: 0.3, load: -10000, ...COMMON },
   },
   fixed_fixed: {
     label: 'Fixed ends',
@@ -51,6 +51,19 @@ export const PROBLEMS = {
 }
 
 export const GRID_MODELS = ['cantilever', 'simply_supported', 'fixed_fixed']
+
+// The mesh choices, and the mesh each one means for a model
+export const DETAIL = [
+  { id: 'coarse', label: 'Coarse', factor: 0.5 },
+  { id: 'standard', label: 'Standard', factor: 1 },
+  { id: 'fine', label: 'Fine', factor: 1.5 },
+]
+export function meshFor(problemType, factor, byGrid = GRID_MODELS.includes(problemType)) {
+  const base = PROBLEMS[problemType].defaults
+  return byGrid
+    ? { nx: Math.min(80, Math.round(base.nx * factor)), ny: Math.min(40, Math.round(base.ny * factor)) }
+    : { mesh_density: Math.round(base.mesh_density * factor) }
+}
 
 // Typical room-temperature values; real grades vary, so users can edit them.
 // Yield is in MPa and density in kg/m³. Concrete is brittle and has no yield

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { PROBLEMS, MATERIALS, GRID_MODELS, holeStresses, matchMaterial, materialCaveat, pointsUp, yieldPascals, reactionName } from '../problems'
+import { DETAIL, PROBLEMS, MATERIALS, GRID_MODELS, holeStresses, meshFor, matchMaterial, materialCaveat, pointsUp, yieldPascals, reactionName } from '../problems'
 import { UNIT_SYSTEMS, fmtFactor, fmtForce, fmtMass, fmtMoment, fmtStress, inputUnit } from '../units'
 import { clearance, countConditions } from '../shape'
 import { Group, Icon, NumberRow, QuantityRow, Row, Segmented, SliderRow, ToggleRow } from './ui'
@@ -108,7 +108,9 @@ function SizeGroup({ mode, problemType, params, setParams, units, setUnits, outl
   )
 }
 
-function HoleStressGroup({ mode, problemType, meshData, solvedParams, outdated, loadType }) {
+function HoleStressGroup({ mode, meshData, solvedParams, outdated, loadType }) {
+  // The solved model, which lags the chosen one for a moment after switching
+  const problemType = meshData?.problem_type
   const s = mode === 'preset' && meshData?.holes && loadType !== 'custom' && holeStresses(problemType, meshData, solvedParams)
   if (!s) return null
   const pulled = problemType === 'plate_hole'
@@ -272,7 +274,9 @@ function LoadGroup({
 
   return (
     <Group title="Load" footer={skippedLoads ? 'The loads you placed in Models are kept there. This test uses the force above.'
-      : ownsLoad ? 'This force is only used in the fracture test.' : undefined}>
+      : mode === 'draw' ? 'This force is only for your drawing. Material and thickness are shared with the other tabs.'
+        : mode === 'preset' ? 'This force is for ready-made models. Your drawing has its own.'
+          : ownsLoad ? 'This force is only used in the fracture test.' : 'Same force as in Models, until you change it here.'}>
       {options.length > 1 && (
         <Row>
           <Segmented label="Load type" className="segmented-fill" options={options} value={loadType} onChange={onLoadType} />
@@ -342,23 +346,15 @@ function MaterialGroup({ params, setParams, yieldStrength, setYieldStrength }) {
   )
 }
 
-const DETAIL = [
-  { id: 'coarse', label: 'Coarse', factor: 0.5 },
-  { id: 'standard', label: 'Standard', factor: 1 },
-  { id: 'fine', label: 'Fine', factor: 1.5 },
-]
-
 function MeshGroup({
   mode, problemType, params, setParams, meshDensity, setMeshDensity, loadType, meshData,
   compareMode, toggleCompareMode, compareMesh, setCompareMesh, onOpenConvergence,
 }) {
   const [open, setOpen] = useState(false)
   const isCustom = loadType === 'custom'
-  const base = PROBLEMS[problemType].defaults
   // Models with holes or inside corners are meshed by detail, not columns and rows
   const outlined = mode === 'preset' && !GRID_MODELS.includes(problemType)
-  const sizeFor = (f) => (outlined ? { mesh_density: Math.round(base.mesh_density * f) }
-    : { nx: Math.min(80, Math.round(base.nx * f)), ny: Math.min(40, Math.round(base.ny * f)) })
+  const sizeFor = (f) => meshFor(problemType, f, !outlined)
   const active = DETAIL.find((d) => {
     const s = sizeFor(d.factor)
     return Object.keys(s).every((k) => s[k] === params[k])

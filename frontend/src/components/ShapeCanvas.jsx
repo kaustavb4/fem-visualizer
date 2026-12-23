@@ -139,9 +139,11 @@ export default function ShapeCanvas({
     return () => observer.disconnect()
   }, [])
 
-  // Ruler labels sit on grid lines, far enough apart to read. Zero is where the
-  // first corner was placed, or the top left of the drawing area before that.
-  const [zeroX, zeroY] = points[0] ?? [0, 0]
+  // Ruler labels, on the grid and far enough apart to read. X runs right and Y
+  // runs up. Zero is the lower left of the drawing area, then the
+  // lower left corner of the finished part.
+  const zeroX = closed ? bounds.x : 3 * GRID_PX
+  const zeroY = closed ? bounds.y + bounds.h : Math.max(1, Math.floor(view.h / GRID_PX) - 3) * GRID_PX
   const every = [1, 2, 5, 10, 20, 50].find((n) => n * GRID_PX * transform.k >= 70) ?? 100
   const ruler = (offset, zero, length) => {
     const gap = every * GRID_PX

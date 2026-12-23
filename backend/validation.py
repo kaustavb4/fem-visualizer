@@ -47,16 +47,22 @@ def run_validation() -> dict:
 
     L3 = 3.0
     sag = P * L3 ** 3 / (48 * E * I) + 1.2 * P * L3 / (4 * G * A)
-    r = solve_fem(nx=30, ny=8, width=L3, height=h, load=-P, problem_type='simply_supported', thickness=T)
-    axis = [np.hypot(*u) for u in r['displacements']]
+    r = solve_fem(nx=60, ny=20, width=L3, height=h, load=-P, problem_type='simply_supported', thickness=T)
+    drop = [-u[1] for u in r['displacements']]
+    # A point support presses into the part, which beam theory leaves out
+    dent = (_at(r, 0, h / 2, drop) + _at(r, L3, h / 2, drop)) / 2
     # Timoshenko and Goodier: a point load on a deep beam lowers the stress opposite it
     bend = P * L3 / 4 * h / 2 / I - 0.133 * P / (T * h / 2)
     cases += [
-        _case('Simply supported beam, center load', 'Sag at the center', 'm', sag, _at(r, L3 / 2, h / 2, axis),
-              'PL³/48EI + 1.2PL/4GA', '30 × 8 mesh'),
+        _case('Simply supported beam, center load', 'Sag at the center, relative to the ends', 'm', sag, _at(r, L3 / 2, h / 2, drop) - dent,
+              'PL³/48EI + 1.2PL/4GA',
+              f'60 × 20 mesh. The ends also drop {dent * 1e6:.1f} µm as the point supports press in. The app\'s displacement includes that, so it reads higher'),
         _case('Simply supported beam, center load', 'Stress under the load, bottom face', 'Pa', bend,
               abs(_at(r, L3 / 2, 0, [s[0] for s in r['node_stress']])), 'M·c/I − 0.133P/(t·h/2)',
-              '30 × 8 mesh. The second term is the deep-beam correction from Timoshenko and Goodier'),
+              '60 × 20 mesh. The second term is the deep-beam correction from Timoshenko and Goodier'),
+        _case('Simply supported beam, center load', 'Peak stress against the simple beam formula', 'Pa', P * L3 / 4 * h / 2 / I,
+              r['max_von_mises'], 'M·c/I',
+              '60 × 20 mesh. This formula is for slender beams and reads about 3% high for one this deep, so the gap never closes fully'),
     ]
 
     r = solve_fem(nx=20, ny=8, width=L, height=h, load=-P, problem_type='fixed_fixed', thickness=T)

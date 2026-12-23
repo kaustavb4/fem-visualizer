@@ -2,6 +2,7 @@ import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import MeshViewer from './components/MeshViewer'
 import Controls from './components/Controls'
 import ShapeCanvas from './components/ShapeCanvas'
+import { MAX_SCALE, fitScale } from './framing'
 import ConvergenceModal from './components/ConvergenceModal'
 import MethodSheet from './components/MethodSheet'
 import WelcomeModal from './components/WelcomeModal'
@@ -10,7 +11,7 @@ import { Icon, Popover, QuantityRow, Row, Segmented, SliderRow, ToggleRow } from
 import { clearance, countConditions, defaultConditions, isHeld, removeHole, resizeShape, shapeArea, shapeBounds, splitEdge, toSolverConditions } from './shape'
 import { RESULT_TYPES, resultField } from './results'
 import { GRID_MODELS, PROBLEMS, matchMaterial, postJson, yieldPascals } from './problems'
-import { fmtForce, setUnitSystem } from './units'
+import { fmtForce, fmtStress, setUnitSystem } from './units'
 
 const SHAPE_SCALE = 120 // px per meter, used when converting drawn points to FEM coordinates
 const PICK_HINTS = {
@@ -26,7 +27,6 @@ const THEME_KEY   = 'fem_visualizer_theme'
 const UNITS_KEY   = 'fem_visualizer_units'
 
 // Exaggeration runs from 1 to 50,000, so its slider is logarithmic
-const MAX_SCALE = 50000
 const scaleToSlider = (v) => (Math.log(v) / Math.log(MAX_SCALE)) * 100
 const sliderToScale = (t) => Math.round(MAX_SCALE ** (t / 100))
 
@@ -66,7 +66,7 @@ export default function App() {
   const [animate, setAnimate]             = useState(false)
   const [notice, setNotice]               = useState(null)
   const [colorScale, setColorScale]       = useState('auto') // 'auto' | 'yield' | 'fixed'
-  const [fixedTop, setFixedTop]           = useState(5e6)
+  const [fixedTop, setFixedTop]           = useState(null) // Pa; remembered while other scales are used
   const [showMethod, setShowMethod]       = useState(null) // null | 'method' | 'validation'
   const [showPeaks, setShowPeaks]         = useState(true)
   const [mode, setMode]                   = useState('preset') // 'preset' | 'draw' | 'crack'
@@ -82,7 +82,7 @@ export default function App() {
   const [units, setUnits]                 = useState(() => localStorage.getItem(UNITS_KEY) ?? 'mm')
   setUnitSystem(units)
   const [viewMode, setViewMode]           = useState('stress')
-  const [dispScale, setDispScale]         = useState(500)
+  const [chosenScales, setChosenScales]   = useState({}) // exaggeration set by hand, for each part
   const [showOriginal, setShowOriginal]   = useState(false)
   const [yieldStrength, setYieldStrength] = useState(matchMaterial(PROBLEMS.cantilever.defaults).yieldMPa)
   const [compareMode, setCompareMode]     = useState(false)
@@ -174,6 +174,11 @@ export default function App() {
   const requestKey = request && JSON.stringify(request)
   const solution   = isDraw && !analyzed ? null : solutions[mode]
   const baseMesh   = solution?.data ?? null
+  // Exaggerated so the part bends by a tenth of its height, worked out from this
+  // part's own answer, so the same setup always looks the same
+  const partKey  = `${mode}|${baseMesh?.problem_type}`
+  const autoScale = useMemo(() => fitScale(baseMesh), [baseMesh])
+  const dispScale = chosenScales[partKey] ?? autoScale
   const outdated   = !!solution && (solution.key !== requestKey
     || (mode === 'crack' && crackElemIdx !== null && crackKey !== requestKey))
 
@@ -187,11 +192,6 @@ export default function App() {
       try {
         const [data, data2] = await Promise.all([request.body, request.second]
           .map((body) => body && postJson(request.path, body, abort.signal)))
-        const ys = data.nodes.map((n) => n[1])
-        const height = Math.max(...ys) - Math.min(...ys)
-        if (data.max_displacement > 0) {
-          setDispScale(Math.max(1, Math.min(Math.round((height * 0.1) / data.max_displacement), MAX_SCALE)))
-        }
         setSolutions((all) => ({ ...all, [mode]: { key: requestKey, data, data2, params: activeParams } }))
       } catch (e) {
         if (abort.signal.aborted) return
@@ -207,6 +207,7 @@ export default function App() {
   const switchProblem = (pt) => {
     if (pt === problemType) return
     clearCrack()
+    setChosenScales({})
     setProblemType(pt)
     patchLoads('preset', { type: 'point', custom: NO_LOADS })
     setOwnLoad((o) => ({ ...o, crack: null }))
@@ -547,6 +548,7 @@ export default function App() {
         setOwnLoad(p.ownLoad ?? { draw: -Math.abs(nextParams.load), crack: null })
         setLoadSetup(nextSetup)
         setSolutions({})
+        setChosenScales({})
         setAnalyzed(false)
         if (p.crackElemIdx != null) { setCrackElemIdx(p.crackElemIdx); setCrackFailedElems(new Set([p.crackElemIdx])) }
         if (Array.isArray(p.shapePoints))         setShapePoints(p.shapePoints)
@@ -591,6 +593,8 @@ export default function App() {
       : isStress && colorScale === 'yield' && yieldPa ? yieldPa
         : isStress && colorScale === 'fixed' ? fixedTop
           : comparing && solution.data2 ? Math.max(...[baseMesh, solution.data2].map((m) => resultField(m, resultType).hi)) : null
+
+  const shownTop = baseMesh && (scaleTop ?? (resultField(baseMesh, resultType === 'disp' ? 'vm' : resultType).hi))
 
   // Size and mass of the drawing, known before anything is solved
   const outline = useMemo(() => {
@@ -709,22 +713,29 @@ export default function App() {
                 <Popover label="Display options" className="btn" keepOpenIn=".viewbar" button={<><Icon name="options" size={16} /><span className="btn-text">Display</span></>}>
                   <SliderRow label="Exaggerate movement" valueText={`×${dispScale.toLocaleString('en-US')}`}
                     min={0} max={100} step={0.5} value={scaleToSlider(dispScale)}
-                    onChange={(e) => setDispScale(sliderToScale(parseFloat(e.target.value)))} />
+                    onChange={(e) => setChosenScales((c) => ({ ...c, [partKey]: sliderToScale(parseFloat(e.target.value)) }))} />
+                  {chosenScales[partKey] !== undefined && (
+                    <Row><button type="button" className="btn btn-block" onClick={() => setChosenScales(({ [partKey]: gone, ...rest }) => rest)}>Use automatic (×{autoScale.toLocaleString('en-US')})</button></Row>
+                  )}
                   <ToggleRow label="Peak labels" checked={showPeaks} onChange={setShowPeaks} />
                   {mode !== 'crack' && (
                     <>
                       <ToggleRow label="Support forces" checked={showReactions} onChange={setShowReactions} />
                       <Row label="Top of the color scale" stacked>
                         <Segmented label="Top of the color scale" className="segmented-fill" value={colorScale} onChange={(id) => {
-                          if (id === 'fixed' && colorScale !== 'fixed' && baseMesh?.max_von_mises > 0) setFixedTop(+baseMesh.max_von_mises.toPrecision(2))
+                          // Locks the scale on screen the first time, then remembers it
+                          if (id === 'fixed' && fixedTop === null) setFixedTop(shownTop)
                           setColorScale(id)
                         }} options={[
                           { id: 'auto', label: 'Peak', title: 'Colors stretch to the highest stress of this result' },
                           { id: 'yield', label: 'Yield', title: 'The top color is exactly the yield strength', disabled: !yieldPa },
-                          { id: 'fixed', label: 'Locked', title: 'Stays the same while you change the part, so colors can be compared' },
+                          { id: 'fixed', label: 'Locked', title: 'Keeps the scale now on screen while you change the part, so colors can be compared' },
                         ]} />
                       </Row>
                       {colorScale === 'fixed' && <QuantityRow kind="strength" label="Locked at" value={fixedTop} min={1} max={1e12} onChange={setFixedTop} />}
+                      {colorScale === 'fixed' && baseMesh.max_von_mises > 0 && fixedTop !== baseMesh.max_von_mises && (
+                        <Row><button type="button" className="btn btn-block" onClick={() => setFixedTop(baseMesh.max_von_mises)}>Lock at the current peak ({fmtStress(baseMesh.max_von_mises)})</button></Row>
+                      )}
                       <ToggleRow label="Stress direction arrows" checked={showVectors} onChange={setShowVectors} />
                       {showVectors && (
                         <SliderRow label="Arrow spacing" valueText={vectorDensity === 1 ? 'Every element' : `1 in ${vectorDensity}`}
@@ -855,7 +866,8 @@ export default function App() {
       </div>
 
       {showConvergence && (
-        <ConvergenceModal isDraw={isDraw} request={request} grid={GRID_MODELS.includes(problemType)} onClose={() => setShowConvergence(false)} />
+        <ConvergenceModal isDraw={isDraw} request={request} problemType={problemType}
+          resultType={['stress', 'deformed'].includes(viewMode) ? resultType : 'vm'} onClose={() => setShowConvergence(false)} />
       )}
       {showMethod && (
         <MethodSheet page={showMethod} setPage={setShowMethod} onClose={() => setShowMethod(null)} />
